@@ -1100,7 +1100,7 @@ fn verify_password(password: &str, stored: Option<&str>) -> Result<bool, Operati
 
 fn derive(password: &str, salt: &[u8]) -> Result<[u8; 32], OperationError> {
     let mut key = [0; 32];
-    let params = Params::new(15, 8, 3, 32).map_err(|_| OperationError::internal())?;
+    let params = Params::new(15, 8, 3).map_err(|_| OperationError::internal())?;
     scrypt(password.as_bytes(), salt, &params, &mut key).map_err(|_| OperationError::internal())?;
     Ok(key)
 }
@@ -1145,6 +1145,15 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 86_400_000;
+
+    #[test]
+    fn verifies_a_password_hash_created_before_the_scrypt_upgrade() {
+        let stored = concat!(
+            "scrypt$32768$8$3$000102030405060708090a0b0c0d0e0f$",
+            "79da5fc5551daf28ca52079f61bf5c89b0e05e2ef6256dd09adbc4f42079ff02",
+        );
+        assert!(checked(verify_password("fixture-password", Some(stored))));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
