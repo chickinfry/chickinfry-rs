@@ -276,6 +276,7 @@ struct State {
     recoveries: usize,
     loss_budgets: usize,
     watchers: usize,
+    backoff: Duration,
 }
 
 struct Subscription {
@@ -620,6 +621,7 @@ impl Subscription {
                 }
                 c.prepared = true;
                 state.first_ready = true;
+                state.backoff = Duration::ZERO;
                 state.deadline = None;
                 self.acknowledge(state);
             }
@@ -688,13 +690,11 @@ impl Subscription {
     }
 
     fn run(self: Arc<Self>) {
-        let mut backoff = RETRY_BASE;
         while self.lock.lock().expect("realtime state").active {
             match self.ticket() {
                 Ok(address) => {
                     if let Some((socket, shutdown)) = dial(address) {
                         self.read_socket(socket, shutdown);
-                        backoff = RETRY_BASE;
                     }
                 }
                 Err(error) => {
@@ -712,10 +712,15 @@ impl Subscription {
                     }
                 }
             }
-            if !self.pause(backoff) {
+            let delay = {
+                let mut state = self.lock.lock().expect("realtime state");
+                let delay = state.backoff.max(RETRY_BASE);
+                state.backoff = (delay * 2).min(Duration::from_secs(5));
+                delay
+            };
+            if !self.pause(delay) {
                 return;
             }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
 
@@ -804,5 +809,103 @@ impl Subscription {
             self.close_socket(&mut state);
             self.start_budget(&mut state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    struct Tickets(String);
+
+    impl Transport for Tickets {
+        fn invoke(&self, _: &str, _: &Value) -> Result<Value, ClientError> {
+            Ok(json!({"ticket": identifier(), "endpoint": self.0}))
+        }
+    }
+
+    #[test]
+    fn backoff_resets_only_after_matching_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let record = opened.clone();
+        thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                record.lock().unwrap().push(Instant::now());
+                let mut ws = tungstenite::accept(stream.unwrap()).unwrap();
+                let mut read = || -> Value {
+                    match ws.read() {
+                        Ok(Message::Text(t)) => serde_json::from_str(t.as_str()).unwrap(),
+                        _ => Value::Null,
+                    }
+                };
+                read(); // subscribe
+                if index == 4 {
+                    while !read().is_null() {}
+                    return;
+                }
+                let ready = json!({"type":"ready","channel":"orders","cursor":""});
+                ws.send(Message::text(ready.to_string())).unwrap();
+                let confirm = match ws.read() {
+                    Ok(Message::Text(t)) => serde_json::from_str::<Value>(t.as_str()).unwrap(),
+                    _ => panic!("missing confirm"),
+                };
+                let echo = match index {
+                    0 | 3 => confirm["confirmation"].clone(),
+                    2 => json!(identifier()),
+                    _ => Value::Null,
+                };
+                if !echo.is_null() {
+                    let mut frame = ready.clone();
+                    frame["confirmation"] = echo;
+                    ws.send(Message::text(frame.to_string())).unwrap();
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let driver = Arc::new(Subscription {
+            channel: "orders".to_owned(),
+            id: identifier().unwrap(),
+            on_gap: None,
+            transport: Arc::new(Tickets(address)),
+            probe: Some(Arc::new(RealtimeProbe {
+                endpoint: Box::new(|v| Ok(v.to_owned())),
+                point: Box::new(|_| {}),
+                dispatch: Box::new(|_, f| f()),
+                control: Box::new(|_| {}),
+            })),
+            lock: Mutex::new(State {
+                active: true,
+                deadline: Some(Instant::now() + BUDGET),
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+        });
+        let run = driver.clone();
+        thread::spawn(move || run.run());
+        let end = Instant::now() + Duration::from_secs(10);
+        while opened.lock().unwrap().len() < 5 {
+            assert!(Instant::now() < end, "connections did not reopen");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut state = driver.lock.lock().unwrap();
+        driver.stop(&mut state, None);
+        drop(state);
+        let opened = opened.lock().unwrap();
+        let gap = |i: usize| opened[i] - opened[i - 1];
+        // Socket 2 only had provisional readiness and socket 3 an unmatched confirmation.
+        assert!(
+            gap(2) >= Duration::from_millis(900) && gap(3) >= Duration::from_millis(1800),
+            "unconfirmed sockets reset the retry delay: {:?}, {:?}",
+            gap(2),
+            gap(3)
+        );
+        assert!(
+            gap(4) <= Duration::from_millis(1500),
+            "matching readiness did not reset the retry delay: {:?}",
+            gap(4)
+        );
     }
 }
