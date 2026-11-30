@@ -609,6 +609,7 @@ impl<'a, H: UserCreationHooks> Auth<'a, H> {
         let session = tx
             .app_auth_sessions
             .insert(AppAuthSessionsInsert {
+                authenticated_at: None,
                 user_id: user.id.clone(),
                 token_hash: token_digest(&access_token),
                 user_session_version: user.session_version,
@@ -1214,6 +1215,7 @@ mod tests {
         fn session() -> Value {
             json!({
                 "id": SESSION_ID, "user_id": USER_ID, "user_session_version": 1,
+                "authenticated_at": null,
                 "created_at": checked(timestamp_at(testing::NOW - 10 * DAY)),
                 "first_login_at": checked(timestamp_at(testing::NOW - 10 * DAY)),
                 "last_renewed_at": checked(timestamp_at(testing::NOW - 600_000)),

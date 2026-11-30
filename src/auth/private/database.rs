@@ -183,6 +183,7 @@ static APP_AUTH_DEVICE_REQUESTS_TABLE: TableDefinition = TableDefinition::new(
     &["id", ],
     &[
         Column::new("approved_at", Kind::Timestamp, true, true, false, ""),
+        Column::new("authenticated_at", Kind::Timestamp, true, true, false, ""),
         Column::new("consumed_at", Kind::Timestamp, true, true, false, ""),
         Column::new("created_at", Kind::Timestamp, false, true, false, ""),
         Column::new("device_code_hash", Kind::Text, false, false, true, ""),
@@ -200,6 +201,7 @@ static APP_AUTH_DEVICE_REQUESTS_TABLE: TableDefinition = TableDefinition::new(
 #[serde(crate = "chickinfry::serde")]
 pub struct AppAuthDeviceRequestsRow {
     pub approved_at: Option<String>,
+    pub authenticated_at: Option<String>,
     pub consumed_at: Option<String>,
     pub created_at: String,
     pub device_code_hash: String,
@@ -217,6 +219,8 @@ pub struct AppAuthDeviceRequestsRow {
 pub struct AppAuthDeviceRequestsInsert {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +247,8 @@ pub struct AppAuthDeviceRequestsInsert {
 pub struct AppAuthDeviceRequestsUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,6 +284,7 @@ pub struct AppAuthDeviceRequestsRepository(chickinfry::orm::Repository);
 
 pub struct AppAuthDeviceRequestsColumns {
     pub approved_at: Column,
+    pub authenticated_at: Column,
     pub consumed_at: Column,
     pub created_at: Column,
     pub device_code_hash: Column,
@@ -295,6 +302,7 @@ impl AppAuthDeviceRequestsRepository {
     pub fn columns(&self) -> AppAuthDeviceRequestsColumns {
         AppAuthDeviceRequestsColumns {
             approved_at: Column::new("approved_at", Kind::Timestamp, true, true, false, ""),
+            authenticated_at: Column::new("authenticated_at", Kind::Timestamp, true, true, false, ""),
             consumed_at: Column::new("consumed_at", Kind::Timestamp, true, true, false, ""),
             created_at: Column::new("created_at", Kind::Timestamp, false, true, false, ""),
             device_code_hash: Column::new("device_code_hash", Kind::Text, false, false, true, ""),
@@ -1145,6 +1153,7 @@ static APP_AUTH_SESSIONS_TABLE: TableDefinition = TableDefinition::new(
     "app_auth_sessions",
     &["id", ],
     &[
+        Column::new("authenticated_at", Kind::Timestamp, true, true, false, ""),
         Column::new("created_at", Kind::Timestamp, false, true, false, ""),
         Column::new("expires_at", Kind::Timestamp, false, false, false, ""),
         Column::new("first_login_at", Kind::Timestamp, true, true, false, ""),
@@ -1161,6 +1170,7 @@ static APP_AUTH_SESSIONS_TABLE: TableDefinition = TableDefinition::new(
 #[derive(Debug, Clone, chickinfry::serde::Serialize, chickinfry::serde::Deserialize)]
 #[serde(crate = "chickinfry::serde")]
 pub struct AppAuthSessionsRow {
+    pub authenticated_at: Option<String>,
     pub created_at: String,
     pub expires_at: String,
     pub first_login_at: Option<String>,
@@ -1176,6 +1186,8 @@ pub struct AppAuthSessionsRow {
 #[derive(Debug, chickinfry::serde::Serialize)]
 #[serde(crate = "chickinfry::serde")]
 pub struct AppAuthSessionsInsert {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     pub expires_at: String,
@@ -1199,6 +1211,8 @@ pub struct AppAuthSessionsInsert {
 #[derive(Debug, Default, chickinfry::serde::Serialize)]
 #[serde(crate = "chickinfry::serde")]
 pub struct AppAuthSessionsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated_at: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1235,6 +1249,7 @@ pub struct AppAuthSessionsPrimaryKey {
 pub struct AppAuthSessionsRepository(chickinfry::orm::Repository);
 
 pub struct AppAuthSessionsColumns {
+    pub authenticated_at: Column,
     pub created_at: Column,
     pub expires_at: Column,
     pub first_login_at: Column,
@@ -1251,6 +1266,7 @@ impl AppAuthSessionsRepository {
 
     pub fn columns(&self) -> AppAuthSessionsColumns {
         AppAuthSessionsColumns {
+            authenticated_at: Column::new("authenticated_at", Kind::Timestamp, true, true, false, ""),
             created_at: Column::new("created_at", Kind::Timestamp, false, true, false, ""),
             expires_at: Column::new("expires_at", Kind::Timestamp, false, false, false, ""),
             first_login_at: Column::new("first_login_at", Kind::Timestamp, true, true, false, ""),

@@ -296,6 +296,7 @@ impl RequestView {
 pub struct Session {
     pub id: String,
     pub user: SessionUser,
+    pub authenticated_at: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -512,6 +513,8 @@ struct HostAuthentication {
 struct HostSession {
     id: String,
     user: SessionUser,
+    #[serde(rename = "authenticatedAt")]
+    authenticated_at: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -847,11 +850,16 @@ async fn serve_request<A: Application>(
             }),
         ) if !session.id.is_empty()
             && !session.user.id.is_empty()
-            && !session.user.email.is_empty() =>
+            && !session.user.email.is_empty()
+            && session
+                .authenticated_at
+                .as_deref()
+                .is_none_or(|value| !value.is_empty()) =>
         {
             Some(Session {
                 id: session.id,
                 user: session.user,
+                authenticated_at: session.authenticated_at,
             })
         }
         _ => return Ok(error_envelope(500, "operation_failed")),
@@ -934,6 +942,7 @@ mod tests {
                 "request_headers": context.request.headers,
                 "authenticated": context.session.is_some(),
                 "session_id": context.session.as_ref().map(|session| &session.id),
+                "authenticated_at": context.session.as_ref().and_then(|session| session.authenticated_at.as_deref()),
                 "user_id": context.session.as_ref().map(|session| &session.user.id),
             }))
         }
@@ -986,11 +995,25 @@ mod tests {
 
     #[test]
     fn host_auth_projects_session_without_native_lookup() {
-        let (response, database_calls) = host_auth_request(Some(host_auth_session()), false);
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body["session_id"], "session-id");
-        assert_eq!(response.body["user_id"], "user-id");
-        assert_eq!(database_calls, 0);
+        for time in [
+            None,
+            Some(Value::Null),
+            Some(json!("2026-11-29T10:00:00.000Z")),
+        ] {
+            let mut auth = host_auth_session();
+            if let Some(value) = &time {
+                auth["session"]["authenticatedAt"] = value.clone();
+            }
+            let (response, database_calls) = host_auth_request(Some(auth), false);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body["session_id"], "session-id");
+            assert_eq!(
+                response.body["authenticated_at"],
+                time.unwrap_or(Value::Null)
+            );
+            assert_eq!(response.body["user_id"], "user-id");
+            assert_eq!(database_calls, 0);
+        }
     }
 
     #[test]
@@ -1493,6 +1516,7 @@ mod tests {
         let user_id = format!("00000000-0000-4000-8000-{:012}", 2);
         let session = json!({
             "id": session_id, "user_id": user_id, "user_session_version": 1,
+            "authenticated_at": null,
             "created_at": timestamp(-172_800_000),
             "first_login_at": if legacy { Value::Null } else { json!(timestamp(-172_800_000)) },
             "last_renewed_at": if legacy { Value::Null } else { json!(timestamp(-600_000)) },

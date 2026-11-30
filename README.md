@@ -87,8 +87,9 @@ require an authentication declaration; otherwise serving fails with
 With authentication enabled, the request host handles built-in authentication
 operations and supplies the verified session for each application request.
 Protected handlers receive a session. Public handlers receive an optional
-session. The session contains its ID and the user's ID and email. Application
-handlers do not receive the original authentication headers.
+session. The session contains its ID, the user's ID and email, and an optional
+verified authentication time (`authenticated_at`) in UTC. Application handlers
+do not receive the original authentication headers.
 
 ## License
 
