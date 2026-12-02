@@ -34,6 +34,11 @@ pub(crate) struct HostRequest<'a> {
     sql: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<&'a [serde_json::Value]>,
+    #[serde(
+        rename = "includeCapabilities",
+        skip_serializing_if = "Option::is_none"
+    )]
+    include_capabilities: Option<bool>,
 }
 
 impl<'a> HostRequest<'a> {
@@ -44,15 +49,19 @@ impl<'a> HostRequest<'a> {
             lease: None,
             sql: Some(sql),
             params: Some(params),
+            include_capabilities: None,
         }
     }
-    pub(crate) fn begin(rid: u64) -> Self {
+    /// Opting in asks the host to report transaction capabilities; the plain
+    /// frame is the one every host understands.
+    pub(crate) fn begin(rid: u64, include_capabilities: bool) -> Self {
         Self {
             rid,
             op: "begin",
             lease: None,
             sql: None,
             params: None,
+            include_capabilities: include_capabilities.then_some(true),
         }
     }
     pub(crate) fn exec(
@@ -67,6 +76,7 @@ impl<'a> HostRequest<'a> {
             lease: Some(lease),
             sql: Some(sql),
             params: Some(params),
+            include_capabilities: None,
         }
     }
     pub(crate) fn finish(rid: u64, op: &'static str, lease: u64) -> Self {
@@ -76,6 +86,7 @@ impl<'a> HostRequest<'a> {
             lease: Some(lease),
             sql: None,
             params: None,
+            include_capabilities: None,
         }
     }
 }
@@ -86,6 +97,10 @@ pub(crate) struct HostResponse {
     pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub lease: Option<u64>,
+    /// Set by hosts whose leased transaction is a real PostgreSQL transaction
+    /// that honors row-locking clauses until it ends.
+    #[serde(default, rename = "supportsShareLock")]
+    pub supports_share_lock: bool,
     #[serde(default)]
     pub error: Option<String>,
 }

@@ -39,28 +39,40 @@ impl DatabasePort {
 pub struct TransactionPort {
     pub(crate) rid: u64,
     pub(crate) lease: u64,
+    pub(crate) supports_share_lock: bool,
     owned: bool,
 }
 
 impl TransactionPort {
     pub async fn begin(port: DatabasePort) -> Result<Self, OperationError> {
-        let response = host::call(HostRequest::begin(port.rid))
+        let mut response = host::call(HostRequest::begin(port.rid, true))
             .await
             .map_err(|_| OperationError::internal())?;
+        // A host predating capability negotiation rejects the unknown field
+        // without opening a transaction; only that reply is retried, plainly.
+        if response.lease.is_none() && response.error.as_deref() == Some("invalid_host_call") {
+            response = host::call(HostRequest::begin(port.rid, false))
+                .await
+                .map_err(|_| OperationError::internal())?;
+        }
         match (response.error, response.lease) {
             (None, Some(lease)) => Ok(Self {
                 rid: port.rid,
                 lease,
+                supports_share_lock: response.supports_share_lock,
                 owned: true,
             }),
             _ => Err(OperationError::internal()),
         }
     }
 
+    /// A borrowed lease carries no host capability reply, so row locks are
+    /// refused on it.
     pub(crate) fn borrowed(rid: u64, lease: u64) -> Self {
         Self {
             rid,
             lease,
+            supports_share_lock: false,
             owned: false,
         }
     }

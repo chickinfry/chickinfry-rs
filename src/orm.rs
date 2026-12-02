@@ -231,7 +231,45 @@ pub struct FindMany {
     pub order_by: Vec<Order>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    pub lock: Option<Lock>,
 }
+
+/// Row lock held by a read until the surrounding transaction ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    Share,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FindById {
+    pub lock: Option<Lock>,
+}
+
+/// Primary-key read input: a bare key, or a key with read options.
+pub struct FindByIdInput<'a> {
+    key: &'a serde_json::Value,
+    options: FindById,
+}
+
+impl<'a> From<&'a serde_json::Value> for FindByIdInput<'a> {
+    fn from(key: &'a serde_json::Value) -> Self {
+        Self {
+            key,
+            options: FindById::default(),
+        }
+    }
+}
+
+impl<'a> From<(&'a serde_json::Value, FindById)> for FindByIdInput<'a> {
+    fn from((key, options): (&'a serde_json::Value, FindById)) -> Self {
+        Self { key, options }
+    }
+}
+
+/// Largest count every generated language represents exactly (2^53 - 1).
+const MAX_COUNT: u64 = (1 << 53) - 1;
+/// PostgreSQL wire protocol limit on bound parameters per statement.
+const MAX_PARAMETERS: usize = 65535;
 
 /// Connection abstraction shared by pooled and transaction repositories.
 #[derive(Clone, Copy)]
@@ -355,14 +393,17 @@ impl Repository {
 
     pub async fn find_by_id<R: serde::de::DeserializeOwned>(
         &self,
-        key: &serde_json::Value,
+        input: impl Into<FindByIdInput<'_>>,
     ) -> Result<Option<R>, OperationError> {
-        let (where_clause, params) = self.primary_key_filter(key, 0)?;
+        let input = input.into();
+        let lock = self.lock_clause(input.options.lock)?;
+        let (where_clause, params) = self.primary_key_filter(input.key, 0)?;
         let sql = format!(
-            "select {} from {} where {} limit 1",
+            "select {} from {} where {} limit 1{}",
             self.table.select_list()?,
             quote(self.table.name)?,
-            where_clause
+            where_clause,
+            lock
         );
         Ok(self.many(&sql, &params).await?.into_iter().next())
     }
@@ -371,6 +412,7 @@ impl Repository {
         &self,
         options: FindMany,
     ) -> Result<Vec<R>, OperationError> {
+        let lock = self.lock_clause(options.lock)?;
         let mut params = Vec::new();
         let mut sql = format!(
             "select {} from {}",
@@ -409,7 +451,113 @@ impl Repository {
             params.push(serde_json::json!(offset));
             sql.push_str(&format!(" offset {}", placeholder(params.len())));
         }
+        sql.push_str(lock);
         self.many(&sql, &params).await
+    }
+
+    /// Counts matching rows in the database.
+    pub async fn count(&self, filter: Option<&Filter>) -> Result<u64, OperationError> {
+        let mut params = Vec::new();
+        // The text cast keeps bigint exact across every host's JSON numbers.
+        let mut sql = format!(
+            "select count(*)::text as \"count\" from {}",
+            quote(self.table.name)?
+        );
+        if let Some(filter) = filter {
+            sql.push_str(" where ");
+            sql.push_str(&compile_filter(filter, &mut params)?);
+        }
+        let rows = self.connection.query(&sql, &params).await?;
+        match rows.as_slice() {
+            [row] => row
+                .get("count")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|text| text.parse::<u64>().ok())
+                .filter(|count| *count <= MAX_COUNT)
+                .ok_or_else(OperationError::internal),
+            _ => Err(OperationError::internal()),
+        }
+    }
+
+    /// Inserts all rows with one statement. Omitted columns take their
+    /// DEFAULT; an explicit null is bound as a parameter.
+    pub async fn insert_many(&self, rows: &[serde_json::Value]) -> Result<(), OperationError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let entries = rows
+            .iter()
+            .map(|row| row.as_object().ok_or_else(OperationError::internal))
+            .collect::<Result<Vec<_>, _>>()?;
+        if entries
+            .iter()
+            .any(|entry| entry.keys().any(|name| self.table.column(name).is_none()))
+        {
+            return Err(OperationError::internal());
+        }
+        let mut columns: Vec<&Column> = self
+            .table
+            .columns
+            .iter()
+            .filter(|column| {
+                entries
+                    .iter()
+                    .any(|entry| entry.contains_key(column.database_name))
+            })
+            .collect();
+        if columns.is_empty() {
+            // Multi-row VALUES needs one target column to spell DEFAULT.
+            columns.push(
+                self.table
+                    .columns
+                    .first()
+                    .ok_or_else(OperationError::internal)?,
+            );
+        }
+        let mut params = Vec::new();
+        let mut tuples = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in &columns {
+                match entry.get(column.database_name) {
+                    Some(value) => {
+                        encode_value(column, value, &mut params)?;
+                        values.push(placeholder(params.len()));
+                    }
+                    None => values.push("default".to_string()),
+                }
+            }
+            if params.len() > MAX_PARAMETERS {
+                return Err(OperationError::internal());
+            }
+            tuples.push(format!("({})", values.join(", ")));
+        }
+        let names = columns
+            .iter()
+            .map(|column| quote(column.database_name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sql = format!(
+            "insert into {} ({}) values {}",
+            quote(self.table.name)?,
+            names.join(", "),
+            tuples.join(", ")
+        );
+        self.connection.query(&sql, &params).await?;
+        Ok(())
+    }
+
+    /// A lock is refused before querying unless the connection is a host
+    /// transaction that advertised PostgreSQL row-lock support, so a read
+    /// never silently runs unlocked.
+    fn lock_clause(&self, lock: Option<Lock>) -> Result<&'static str, OperationError> {
+        match (lock, self.connection) {
+            (None, _) => Ok(""),
+            (Some(Lock::Share), Connection::Transactional(port)) if port.supports_share_lock => {
+                Ok(" for share")
+            }
+            (Some(_), _) => Err(OperationError::not_implemented()),
+        }
     }
 
     /// Updates the row behind the primary key. Primary-key columns are
@@ -985,6 +1133,171 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn insert_many_binds_one_statement_with_defaults_and_bounds() {
+        let repository = Repository::new(&TABLE, DatabasePort::new(1));
+        let rows = [
+            json!({"id": 1, "name": "a"}),
+            json!({"id": 2, "count": null, "name": "b"}),
+        ];
+        let result = testing::run(
+            |request| {
+                assert_eq!(
+                    request["sql"],
+                    "insert into \"records\" (\"id\", \"count\", \"name\") values ($1, default, $2), ($3, $4, $5)"
+                );
+                assert_eq!(request["params"], json!([1, "a", 2, null, "b"]));
+                json!({"rows": []})
+            },
+            repository.insert_many(&rows),
+        );
+        assert!(result.is_ok());
+        let empty_rows = testing::run(
+            |request| {
+                assert_eq!(
+                    request["sql"],
+                    "insert into \"records\" (\"id\") values (default), (default)"
+                );
+                json!({"rows": []})
+            },
+            repository.insert_many(&[json!({}), json!({})]),
+        );
+        assert!(empty_rows.is_ok());
+        let oversized: Vec<Value> = (0..21_846)
+            .map(|id| json!({"id": id, "count": 1, "name": "n"}))
+            .collect();
+        for rows in [
+            Vec::new(),
+            oversized,
+            vec![json!({"id": 1, "name": null})],
+            vec![json!({"id": 1, "missing": 1})],
+        ] {
+            let result = testing::run(
+                |_| panic!("rejected bulk insert reached the database"),
+                repository.insert_many(&rows),
+            );
+            assert_eq!(result.is_ok(), rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn count_parses_exact_aggregate_within_safe_integers() {
+        let repository = Repository::new(&TABLE, DatabasePort::new(1));
+        let filter = Filter::eq(TABLE.columns[2], json!("a"));
+        for (stored, expected) in [
+            ("0", Some(0)),
+            ("9007199254740991", Some(9_007_199_254_740_991)),
+            ("9007199254740992", None),
+            ("-1", None),
+            ("+1", None),
+        ] {
+            let result = testing::run(
+                move |request| {
+                    assert_eq!(
+                        request["sql"],
+                        "select count(*)::text as \"count\" from \"records\" where \"name\" = $1"
+                    );
+                    assert_eq!(request["params"], json!(["a"]));
+                    json!({"rows": [{"count": stored}]})
+                },
+                repository.count(Some(&filter)),
+            );
+            assert_eq!(result.ok(), expected, "{stored}");
+        }
+    }
+
+    #[test]
+    fn share_lock_requires_an_advertising_host_transaction() {
+        let key = json!({"id": 1});
+        let row = json!({"id": 1, "count": null, "name": "a"});
+        let pooled = Repository::new(&TABLE, DatabasePort::new(1));
+        let borrowed = Repository::transactional(
+            &TABLE,
+            Connection::Transactional(TransactionPort::borrowed(1, 7)),
+        );
+        let share = FindById {
+            lock: Some(Lock::Share),
+        };
+        for repository in [&pooled, &borrowed] {
+            let error = testing::run(
+                |_| panic!("refused lock reached the database"),
+                repository.find_by_id::<Value>((&key, share)),
+            )
+            .expect_err("lock without support");
+            assert_eq!(error.status, 501);
+        }
+        // Begin replies in order: opted-in capability reply, legacy success,
+        // and an old host rejecting the opt-in field before a plain retry.
+        for (replies, supported) in [
+            (vec![json!({"lease": 3, "supportsShareLock": true})], true),
+            (vec![json!({"lease": 3})], false),
+            (
+                vec![json!({"error": "invalid_host_call"}), json!({"lease": 3})],
+                false,
+            ),
+        ] {
+            let output = row.clone();
+            let mut replies = replies.into_iter();
+            let mut opted_in = true;
+            let result = testing::run(
+                move |request| match request["op"].as_str() {
+                    Some("begin") => {
+                        assert_eq!(request.get("includeCapabilities").is_some(), opted_in);
+                        opted_in = false;
+                        replies.next().expect("unexpected begin retry")
+                    }
+                    _ => {
+                        assert_eq!(request["lease"], 3);
+                        let sql = request["sql"].as_str().unwrap();
+                        assert!(sql.ends_with(" for share"), "{sql}");
+                        json!({"rows": [output]})
+                    }
+                },
+                async {
+                    let port = TransactionPort::begin(DatabasePort::new(1)).await?;
+                    let repository =
+                        Repository::transactional(&TABLE, Connection::Transactional(port));
+                    let found = repository.find_by_id::<Value>((&key, share)).await?;
+                    let many = repository
+                        .find_many::<Value>(FindMany {
+                            limit: Some(1),
+                            lock: Some(Lock::Share),
+                            ..Default::default()
+                        })
+                        .await?;
+                    Ok::<_, OperationError>((found, many))
+                },
+            );
+            match result {
+                Ok((found, many)) => {
+                    assert!(supported);
+                    assert_eq!(found, Some(row.clone()));
+                    assert_eq!(many.len(), 1);
+                }
+                Err(error) => {
+                    assert!(!supported);
+                    assert_eq!(error.status, 501);
+                }
+            }
+        }
+        // Only the explicit invalid_host_call reply is retried, and only once.
+        for replies in [
+            vec![
+                json!({"error": "invalid_host_call"}),
+                json!({"error": "invalid_host_call"}),
+            ],
+            vec![json!({"error": "database_failed"})],
+            vec![json!({"rows": 5})],
+        ] {
+            let mut replies = replies.into_iter();
+            let result = testing::run(
+                move |_| replies.next().expect("unexpected begin retry"),
+                TransactionPort::begin(DatabasePort::new(1)),
+            );
+            assert!(result.is_err());
         }
     }
 }
