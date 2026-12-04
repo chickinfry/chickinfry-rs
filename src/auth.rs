@@ -39,6 +39,12 @@ pub struct Tokens {
     pub session_id: String,
 }
 
+/// Result of completing a password reset.
+#[derive(serde::Serialize)]
+pub struct Accepted {
+    pub accepted: bool,
+}
+
 pub struct VerifiedIdentity {
     pub subject: String,
     pub verified_email: String,
@@ -161,6 +167,88 @@ impl<'a, H: UserCreationHooks> Auth<'a, H> {
         self.cleanup().await;
         self.committed(&user).await?;
         Ok(tokens)
+    }
+
+    /// Completes a password reset using a token issued for this project.
+    pub async fn reset_password(
+        &self,
+        token: &str,
+        password: &str,
+    ) -> Result<Accepted, OperationError> {
+        const PASSWORD_RESET: &str = "password_reset";
+
+        validate_password(password)?;
+        validate_token(token).map_err(|_| invalid_action_token())?;
+        let action_tokens = &self.db.app_auth_action_tokens;
+        let columns = action_tokens.columns();
+        let action = action_tokens
+            .find_many(FindMany {
+                r#where: Some(Filter::and(vec![
+                    Filter::eq(columns.kind, json!(PASSWORD_RESET)),
+                    Filter::eq(columns.token_hash, json!(token_digest(token))),
+                ])),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(invalid_action_token)?;
+        let password_hash = hash_password(password)?;
+
+        self.db
+            .transaction(async |tx| {
+                // Take the user lock before the token lock, as the hosted flow does.
+                let user = tx
+                    .app_auth_users
+                    .increment_if(
+                        AppAuthUsersPrimaryKey { id: action.user_id },
+                        Filter::is_null(tx.app_auth_users.columns().disabled_at),
+                        AppAuthUsersIncrement {
+                            session_version: Some(1),
+                        },
+                        AppAuthUsersUpdate {
+                            password_hash: Some(Some(password_hash)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .ok_or_else(invalid_action_token)?;
+                let action_tokens = &tx.app_auth_action_tokens;
+                let columns = action_tokens.columns();
+                let now = timestamp(0)?;
+                let consumed = action_tokens
+                    .update_if(
+                        AppAuthActionTokensPrimaryKey { id: action.id },
+                        Filter::and(vec![
+                            Filter::eq(columns.kind, json!(PASSWORD_RESET)),
+                            Filter::is_null(columns.consumed_at),
+                            Filter::gt(columns.expires_at, json!(now)),
+                        ]),
+                        AppAuthActionTokensUpdate {
+                            consumed_at: Some(Some(now)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .ok_or_else(invalid_action_token)?;
+                if expired(&consumed.expires_at)? {
+                    return Err(invalid_action_token());
+                }
+                if user.email_verified_at.is_none() {
+                    tx.app_auth_users
+                        .update(
+                            AppAuthUsersPrimaryKey { id: user.id },
+                            AppAuthUsersUpdate {
+                                email_verified_at: Some(Some(timestamp(0)?)),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                }
+                Ok(Accepted { accepted: true })
+            })
+            .await
     }
 
     pub async fn signin(&self, email: &str, password: &str) -> Result<Tokens, OperationError> {
@@ -968,7 +1056,7 @@ fn normalize_email(value: &str) -> Result<String, OperationError> {
 }
 
 fn validate_password(password: &str) -> Result<(), OperationError> {
-    if password.chars().count() < 15 || password.len() > 1024 {
+    if password.chars().count() < 8 || password.len() > 1024 {
         return Err(OperationError::from_code("invalid_input", 400));
     }
     Ok(())
@@ -983,6 +1071,10 @@ fn validate_token(token: &str) -> Result<(), OperationError> {
         return Err(OperationError::invalid_token());
     }
     Ok(())
+}
+
+fn invalid_action_token() -> OperationError {
+    OperationError::from_code("invalid_action_token", 400)
 }
 
 struct SessionPolicy {
@@ -1245,6 +1337,136 @@ mod tests {
             json!({"rows": [row]})
         }
 
+        #[test]
+        fn reset_password_applies_signup_limits_and_updates_credentials() {
+            let auth = checked(Auth::new(DatabasePort::new(1), &[], &NoHooks));
+            let token = "a".repeat(43);
+            for password in ["a😀bcdef".to_owned(), "😀".repeat(256) + "x"] {
+                let (result, calls) = run(vec![], auth.reset_password(&token, &password));
+                assert_eq!(result.err().unwrap().code, "invalid_input");
+                assert!(calls.is_empty());
+            }
+
+            let action = reset_action(&token);
+            let now = json!(checked(timestamp(0)));
+            for password in [
+                "a😀bcdefg".to_owned(),
+                "a😀bcdefgh".to_owned(),
+                "😀".repeat(256),
+            ] {
+                let (result, calls) = run(
+                    vec![
+                        ("query", rows(action.clone())),
+                        ("begin", json!({"lease": 7})),
+                        ("exec", rows(user())),
+                        ("exec", rows(action.clone())),
+                        ("exec", rows(user())),
+                        ("commit", json!({})),
+                    ],
+                    auth.reset_password(&token, &password),
+                );
+                assert_eq!(json!(checked(result)), json!({"accepted": true}));
+                assert_eq!(
+                    &calls[0]["params"],
+                    &json!(["password_reset", token_digest(&token), 1])
+                );
+                assert!(
+                    calls[2]["sql"]
+                        .as_str()
+                        .unwrap()
+                        .contains("\"session_version\" = \"session_version\" + $1")
+                );
+                assert_eq!(calls[2]["params"][0], 1);
+                let stored = assignment(&calls[2], "password_hash").and_then(Value::as_str);
+                assert!(checked(verify_password(&password, stored)));
+                assert_eq!(assignment(&calls[3], "consumed_at"), Some(&now));
+                assert_eq!(assignment(&calls[4], "email_verified_at"), Some(&now));
+                assert_eq!(calls.last().unwrap()["op"], "commit");
+            }
+        }
+
+        #[test]
+        fn reset_password_rejects_disabled_users_before_consuming_token() {
+            let auth = checked(Auth::new(DatabasePort::new(1), &[], &NoHooks));
+            let token = "a".repeat(43);
+            let (result, calls) = run(
+                vec![
+                    ("query", rows(reset_action(&token))),
+                    ("begin", json!({"lease": 7})),
+                    ("exec", json!({"rows": []})),
+                    ("rollback", json!({})),
+                ],
+                auth.reset_password(&token, "password"),
+            );
+            let error = result.err().unwrap();
+            assert_eq!(error.code, "invalid_action_token");
+            assert_eq!(error.status, 400);
+            let sql = calls[2]["sql"].as_str().unwrap();
+            let predicate = sql
+                .split_once(" where ")
+                .unwrap()
+                .1
+                .split_once(" returning ")
+                .unwrap()
+                .0;
+            let params = calls[2]["params"].as_array().unwrap();
+            let mut user = user();
+            assert!(matches_filter(predicate, params, &user));
+            user["disabled_at"] = json!(checked(timestamp(0)));
+            assert!(!matches_filter(predicate, params, &user));
+            assert_eq!(calls[3]["op"], "rollback");
+        }
+
+        #[test]
+        fn reset_password_rolls_back_if_token_cannot_be_consumed() {
+            let auth = checked(Auth::new(DatabasePort::new(1), &[], &NoHooks));
+            let token = "a".repeat(43);
+            let action = reset_action(&token);
+            let (result, calls) = run(
+                vec![
+                    ("query", rows(action.clone())),
+                    ("begin", json!({"lease": 7})),
+                    ("exec", rows(user())),
+                    ("exec", json!({"rows": []})),
+                    ("rollback", json!({})),
+                ],
+                auth.reset_password(&token, "password"),
+            );
+            let error = result.err().unwrap();
+            assert_eq!(error.code, "invalid_action_token");
+            assert_eq!(error.status, 400);
+            let sql = calls[3]["sql"].as_str().unwrap();
+            let predicate = sql
+                .split_once(" where ")
+                .unwrap()
+                .1
+                .split_once(" returning ")
+                .unwrap()
+                .0;
+            let params = calls[3]["params"].as_array().unwrap();
+            assert!(matches_filter(predicate, params, &action));
+            let mut replayed = action.clone();
+            replayed["consumed_at"] = json!(checked(timestamp(0)));
+            assert!(!matches_filter(predicate, params, &replayed));
+            let mut expired = action;
+            expired["expires_at"] = json!(checked(timestamp(0)));
+            assert!(!matches_filter(predicate, params, &expired));
+            assert_eq!(calls.last().unwrap()["op"], "rollback");
+        }
+
+        fn reset_action(token: &str) -> Value {
+            json!({
+                "id": "00000000-0000-4000-8000-000000000004",
+                "user_id": USER_ID,
+                "kind": "password_reset",
+                "token_hash": token_digest(token),
+                "created_at": checked(timestamp(0)),
+                "expires_at": checked(timestamp(DAY)),
+                "attempts": 0,
+                "consumed_at": null,
+            })
+        }
+
         fn run<T>(
             script: Vec<(&'static str, Value)>,
             future: impl Future<Output = T>,
@@ -1285,8 +1507,9 @@ mod tests {
             let sql = request["sql"].as_str()?;
             let assignments = sql.split_once(" set ")?.1.split_once(" where ")?.0;
             for term in assignments.split(", ") {
-                let (name, index) = term.split_once(" = $").unwrap();
-                if name.trim_matches('"') == column {
+                if let Some((name, index)) = term.split_once(" = $")
+                    && name.trim_matches('"') == column
+                {
                     return request["params"].get(index.parse::<usize>().unwrap() - 1);
                 }
             }
@@ -1951,6 +2174,52 @@ mod tests {
                     .contains("cleanup_private_failure_marker")
             );
             assert!(calls[8]["op"] == "commit" && calls.last().unwrap()["op"] == "rollback");
+        }
+
+        #[test]
+        fn signup_enforces_password_character_and_byte_limits() {
+            let auth = checked(Auth::new(DatabasePort::new(1), &[], &NoHooks));
+            let email = "user@example.test";
+            let byte_limit = "🌱".repeat(256);
+
+            for password in ["🌱abcdef".to_owned(), format!("{byte_limit}a")] {
+                let (result, calls) = run(vec![], auth.signup(email, &password));
+                assert_eq!(
+                    result
+                        .map(|_| ())
+                        .map_err(|error| (error.status, error.code)),
+                    Err((400, "invalid_input".into()))
+                );
+                assert!(calls.is_empty());
+            }
+
+            for password in ["🌱abcdefg", "🌱abcdefgh", &byte_limit] {
+                let (result, _) = run(
+                    vec![
+                        ("query", json!({"rows": []})),
+                        (
+                            "query",
+                            rows(json!({
+                                "action": "signup", "key_hash": "a".repeat(64), "attempt_count": 1,
+                                "expires_at": checked(timestamp_at(testing::NOW + DAY)),
+                            })),
+                        ),
+                        ("begin", json!({"lease": 7})),
+                        ("exec", rows(user())),
+                        ("exec", rows(session())),
+                        ("exec", rows(refresh())),
+                        ("commit", json!({})),
+                        ("begin", json!({"lease": 7})),
+                        ("exec", json!({"rows": []})),
+                        ("exec", json!({"rows": []})),
+                        ("exec", json!({"rows": []})),
+                        ("commit", json!({})),
+                    ],
+                    auth.signup(email, password),
+                );
+                let tokens = checked(result);
+                assert_eq!(tokens.user_id, USER_ID);
+            }
         }
 
         #[test]
