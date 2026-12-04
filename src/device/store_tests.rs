@@ -25,6 +25,7 @@ impl Fixture {
             app: "test-app".into(),
             origin: "https://example.com".into(),
             project: "test-project".into(),
+            environment: String::new(),
         }
     }
     fn open(&self) -> Device {
@@ -66,6 +67,157 @@ fn tombstone_rejects_late_recreation_after_restart() {
     let reopened = f.open();
     assert!(reopened.read().unwrap().records.is_empty());
     assert!(!reopened.replace(old.generation, old).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn logout_block_follows_a_directory_alias_only_after_validation() {
+    let f = Fixture::new();
+    let store = f.open();
+    let child = f.0.join("child");
+    let alias = child.join("..");
+    std::fs::write(&child, []).unwrap();
+
+    assert!(Device::open_for_logout(&alias, f.scope()).is_err());
+    assert!(store.read().is_ok());
+
+    std::fs::remove_file(&child).unwrap();
+    let target = f.0.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &child).unwrap();
+    assert!(Device::open_for_logout(&alias, f.scope()).is_err());
+    assert!(store.read().is_ok());
+
+    std::fs::remove_file(&child).unwrap();
+    std::fs::create_dir(&child).unwrap();
+    assert!(store.read().is_err());
+    assert!(Device::open(&alias, f.scope()).unwrap().read().is_err());
+
+    std::fs::remove_dir(&child).unwrap();
+    assert!(store.read().is_err());
+    store.with_logout(false, |session| session.cleanup).unwrap();
+    std::fs::create_dir(&child).unwrap();
+    assert!(Device::open(&alias, f.scope()).unwrap().read().is_ok());
+}
+
+#[test]
+fn logout_block_stays_with_the_original_directory_after_a_move() {
+    let f = Fixture::new();
+    let root = f.0.join("current");
+    let moved = f.0.join("moved");
+    let original = Device::open(&root, f.scope()).unwrap();
+    assert!(!original.block_logout().unwrap());
+
+    std::fs::rename(&root, &moved).unwrap();
+    let replacement = Device::open(&root, f.scope()).unwrap();
+    assert!(replacement.read().is_ok());
+    assert!(
+        original
+            .with_logout(true, |session| session.cleanup)
+            .is_err()
+    );
+
+    let moved = Device::open(&moved, f.scope()).unwrap();
+    assert!(moved.read().is_err());
+    moved.with_logout(false, |session| session.cleanup).unwrap();
+    assert!(moved.read().is_ok());
+}
+
+#[test]
+fn logout_blocks_restart_with_only_empty_snapshot() {
+    let f = Fixture::new();
+    let d = f.open();
+    let mut state = Snapshot::default();
+    state
+        .records
+        .insert(key("user-a", "session"), b"synthetic-session".to_vec());
+    state.reads.insert(
+        "catalog".into(),
+        ReadEntry {
+            stored_at: "2026-01-01T00:00:00Z".into(),
+            output: serde_json::json!({"items": ["old"]}),
+        },
+    );
+    assert!(d.replace(0, state).unwrap());
+
+    let file = files::open(&d.path("lock"), false).unwrap().unwrap();
+    file.try_lock().unwrap();
+    let lock = Lock(file);
+    assert!(lock.set_logout_pending(true).is_err());
+    let marker = d.path("logout");
+    std::fs::create_dir(&marker).unwrap();
+
+    assert!(d.clear_for_logout(&lock, 1).is_err());
+    assert!(!lock.logout_pending().unwrap());
+    drop(lock);
+    drop(d);
+    // Remove the fault so only the replacement snapshot can block the old session.
+    std::fs::remove_dir(marker).unwrap();
+    assert!(child(&f, "empty").wait().unwrap().success());
+}
+
+#[test]
+fn logout_blocks_restart_with_only_one_marker() {
+    for lock_writable in [true, false] {
+        assert_logout_marker_blocks_restart(lock_writable);
+    }
+}
+
+fn assert_logout_marker_blocks_restart(lock_writable: bool) {
+    let f = Fixture::new();
+    let d = f.open();
+    let mut state = Snapshot::default();
+    state.records.insert(
+        session_key(),
+        serde_json::to_vec(&serde_json::json!({
+            "access_token": "a".repeat(43),
+            "refresh_token": "b".repeat(43),
+            "expires_at": "2099-01-01T00:00:00Z",
+            "refresh_expires_at": "2099-01-02T00:00:00Z",
+            "user_id": "user-a",
+            "session_id": "session-a"
+        }))
+        .unwrap(),
+    );
+    state.reads.insert(
+        "catalog".into(),
+        ReadEntry {
+            stored_at: "2026-01-01T00:00:00Z".into(),
+            output: serde_json::json!({"items": ["old"]}),
+        },
+    );
+    assert!(d.replace(0, state).unwrap());
+
+    let failure = f.0.join("reject-replace");
+    std::fs::write(&failure, []).unwrap();
+    let file = files::open(&d.path("lock"), lock_writable)
+        .unwrap()
+        .unwrap();
+    file.try_lock().unwrap();
+    let lock = Lock(file);
+    assert!(d.clear_for_logout(&lock, 1).is_err());
+    assert_eq!(lock.logout_pending().unwrap(), lock_writable);
+    assert_eq!(
+        files::open(&d.path("logout"), false).unwrap().is_some(),
+        !lock_writable
+    );
+    let retained = d.load().unwrap();
+    assert!(!retained.credentials().unwrap().is_empty());
+    assert!(retained.reads.contains_key("catalog"));
+    drop(lock);
+    drop(d);
+    std::fs::remove_file(failure).unwrap();
+
+    assert!(child(&f, "logout-blocked").wait().unwrap().success());
+    f.open()
+        .with_logout(false, |session| {
+            assert!(!session.credentials.is_empty());
+            session.cleanup
+        })
+        .unwrap();
+    let cleared = f.open().read().unwrap();
+    assert!(cleared.credentials().unwrap().is_empty());
+    assert!(cleared.reads.is_empty());
 }
 
 #[test]
@@ -231,6 +383,7 @@ fn subprocess() {
         app: "test-app".into(),
         origin: "https://example.com".into(),
         project: "test-project".into(),
+        environment: String::new(),
     };
     let mode = std::env::var("DEVICE_CHILD_MODE").unwrap();
     let opened = Device::open(&root, scope.clone());
@@ -302,7 +455,14 @@ fn subprocess() {
                 .get(&key("user-a", "session"))
                 .is_some_and(|value| value == b"subprocess-session")
         ),
-        "empty" | "host-empty" => assert!(d.read().unwrap().records.is_empty()),
+        "empty" | "host-empty" => {
+            let state = d.read().unwrap();
+            assert!(state.records.is_empty());
+            assert!(state.reads.is_empty());
+        }
+        "logout-blocked" => assert!(
+            matches!(d.read(), Err(ClientError { message, .. }) if message == "device_storage_unavailable")
+        ),
         "claimed-and-waiting" => {
             let state = d.read().unwrap();
             assert!(
@@ -504,13 +664,17 @@ fn swapped_scope_is_never_reset_or_returned() {
     assert!(std::fs::read(&path).unwrap() == before);
 }
 
-pub(super) fn before_replace(root: &Path) {
+pub(super) fn before_replace(root: &Path) -> Result<(), ClientError> {
+    if root.join("reject-replace").is_file() {
+        return Err(error("unavailable"));
+    }
     if std::env::var("DEVICE_CHILD_MODE").as_deref() == Ok("uncommitted") {
         std::fs::write(root.join("ready"), b"ready").unwrap();
         loop {
             std::thread::park();
         }
     }
+    Ok(())
 }
 
 pub(super) fn pause_replace(root: &Path) {

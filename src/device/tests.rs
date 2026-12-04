@@ -10,6 +10,7 @@ fn persistence_selection_does_not_persist_request_bearers() {
         app: "test-app".into(),
         origin: "https://example.com".into(),
         project: "test-project".into(),
+        environment: String::new(),
     };
     assert!(disabled.device_store(scope).unwrap().is_none());
     let token = "a".repeat(43);
@@ -32,6 +33,7 @@ fn clones_share_the_bound_device_and_explicit_bearers_bypass_it() {
         app: "test-app".into(),
         origin: "https://example.com".into(),
         project: "test-project".into(),
+        environment: String::new(),
     };
     let open = device::Device::open;
     let first = client

@@ -143,6 +143,38 @@ pub(super) fn directory(path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
+pub(super) fn directory_identity(path: &Path) -> Result<super::DirectoryIdentity, ClientError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(super::io_error)?;
+    let metadata = directory.metadata().map_err(super::io_error)?;
+    no_reparse(&metadata)?;
+    if !metadata.is_dir() {
+        return Err(error("unavailable"));
+    }
+    let mut info = FILE_ID_INFO {
+        volume: 0,
+        id: [0; 16],
+    };
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(super::io_error(std::io::Error::last_os_error()));
+    }
+    Ok((info.volume, info.id))
+}
+
 pub(super) fn create(path: &Path) -> Result<std::fs::File, ClientError> {
     use std::os::windows::io::FromRawHandle;
     let (_descriptor, attributes) = attributes()?;
@@ -266,6 +298,8 @@ mod ffi {
     pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    pub const FileIdInfo: i32 = 0x12;
     pub const FILE_SHARE_READ: u32 = 1;
     pub const FILE_SHARE_WRITE: u32 = 2;
     pub const FILE_SHARE_DELETE: u32 = 4;
@@ -318,6 +352,11 @@ mod ffi {
         pub index: [u32; 2],
     }
     #[repr(C)]
+    pub struct FILE_ID_INFO {
+        pub volume: u64,
+        pub id: [u8; 16],
+    }
+    #[repr(C)]
     pub struct GUID {
         pub data1: u32,
         pub data2: u16,
@@ -357,6 +396,12 @@ mod ffi {
         pub fn GetFileInformationByHandle(
             handle: *mut c_void,
             info: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> i32;
+        pub fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
         ) -> i32;
     }
     #[link(name = "advapi32")]

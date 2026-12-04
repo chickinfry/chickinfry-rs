@@ -19,7 +19,7 @@ mod common;
 #[path = "common/error.rs"]
 mod error;
 
-use client::{ClientError, HttpTransport, OperationError};
+use client::{ClientError, HttpTransport, OperationError, Transport};
 use common::{response, serve, serve_with};
 use error::assert_safe_protocol;
 use serde_json::json;
@@ -139,6 +139,36 @@ fn rejects_oversized_responses() {
     );
     let request = receiver.recv().expect("recorded request");
     assert_eq!(request.path, "/svc.op");
+}
+
+#[test]
+fn offline_disabled_distinguishes_disconnect_from_server_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let client = HttpTransport::new(&origin, None).unwrap();
+    let input = json!({});
+    let error = client
+        .invoke_offline_disabled("svc.buy", &input, false)
+        .unwrap_err();
+    assert_eq!(error.code, "offline_unavailable");
+    assert!(error.outcome_unknown);
+    assert_eq!(
+        client.invoke("svc.buy", &input).unwrap_err().code,
+        "unavailable"
+    );
+
+    let (origin, requests) = serve(&[response(
+        "HTTP/1.1 503 Service Unavailable",
+        r#"{"error":"unavailable"}"#,
+    )]);
+    let client = HttpTransport::new(&origin, None).unwrap();
+    let error = client
+        .invoke_offline_disabled("svc.buy", &input, false)
+        .unwrap_err();
+    assert_eq!(error.code, "unavailable");
+    assert_eq!(error.status, Some(503));
+    assert_eq!(requests.recv().unwrap().path, "/svc.buy");
 }
 
 #[test]

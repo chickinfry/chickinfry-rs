@@ -11,6 +11,28 @@ mod windows;
 #[path = "macos.rs"]
 mod macos;
 
+#[cfg(unix)]
+pub(super) type DirectoryIdentity = (u64, u64);
+
+#[cfg(unix)]
+pub(super) fn directory_identity(path: &Path) -> Result<DirectoryIdentity, ClientError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
+    if !metadata.is_dir() {
+        return Err(error("unavailable"));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(super) type DirectoryIdentity = (u64, [u8; 16]);
+
+#[cfg(windows)]
+pub(super) fn directory_identity(path: &Path) -> Result<DirectoryIdentity, ClientError> {
+    windows::directory_identity(path)
+}
+
 pub(super) fn state_home() -> Result<PathBuf, ClientError> {
     #[cfg(all(test, any(target_os = "macos", windows)))]
     if let Some(root) = std::env::var_os("DEVICE_CHILD_ROOT") {
@@ -66,23 +88,35 @@ pub(super) fn directory(path: &Path) -> Result<(), ClientError> {
     check_directory(path)
 }
 
+fn directory_metadata(path: &Path) -> Result<fs::Metadata, ClientError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(error("unavailable"));
+    }
+    #[cfg(windows)]
+    windows::no_reparse(&metadata)?;
+    Ok(metadata)
+}
+
 fn ancestors(path: &Path) -> Result<(), ClientError> {
     for ancestor in path.ancestors() {
-        let metadata = fs::symlink_metadata(ancestor).map_err(io_error)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(error("unavailable"));
-        }
+        let _metadata = directory_metadata(ancestor)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+            if _metadata.mode() & 0o022 != 0 && _metadata.mode() & 0o1000 == 0 {
                 return Err(error("unavailable"));
             }
         }
-        #[cfg(windows)]
-        windows::no_reparse(&metadata)?;
     }
     Ok(())
+}
+
+pub(super) fn existing_directory_identity(path: &Path) -> Result<DirectoryIdentity, ClientError> {
+    for ancestor in path.ancestors() {
+        directory_metadata(ancestor)?;
+    }
+    directory_identity(path)
 }
 
 pub(super) fn check_directory(path: &Path) -> Result<(), ClientError> {

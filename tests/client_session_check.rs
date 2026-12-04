@@ -220,6 +220,948 @@ fn signed_out_client_relogs_in_and_sends_only_allowed_calls() {
 }
 
 #[test]
+fn device_session_survives_reopen_and_logout_clears_it_on_disconnect() {
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+        response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+    ]);
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-session-{}", std::process::id()));
+    let client = |environment| {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(root.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", environment)
+            .unwrap()
+    };
+    client("staging")
+        .invoke_public("auth.signin", &json!({}))
+        .unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert_eq!(
+        client("production")
+            .invoke("catalog.find", &json!({}))
+            .unwrap_err()
+            .code,
+        "unauthenticated"
+    );
+    client("staging")
+        .invoke("catalog.find", &json!({}))
+        .unwrap();
+    assert_eq!(
+        requests.recv().unwrap().authorization,
+        Some(format!("Bearer {}", token("access")))
+    );
+    assert!(client("staging").invoke("auth.logout", &json!({})).is_err());
+    assert_eq!(
+        client("staging")
+            .invoke("catalog.find", &json!({}))
+            .unwrap_err()
+            .code,
+        "unauthenticated"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn device_logout_refreshes_an_expired_session_without_restoring_it() {
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+        response("HTTP/1.1 401 Unauthorized", r#"{"error":"invalid_token"}"#),
+        response("HTTP/1.1 200 OK", &refresh_body("rotated", "next-refresh")),
+        response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+    ]);
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-logout-refresh-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    let logout = client.invoke("auth.logout", &input);
+    let restarted = open().invoke("catalog.find", &input);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(logout.unwrap()["status"], "ok");
+    assert_eq!(restarted.unwrap_err().code, "unauthenticated");
+    for (path, bearer) in [
+        ("/auth.signin", None),
+        ("/auth.logout", Some("access")),
+        ("/auth.refresh", None),
+        ("/auth.logout", Some("rotated")),
+    ] {
+        let request = requests.recv().unwrap();
+        assert_eq!(request.path, path);
+        assert!(request.authorization == bearer.map(|seed| format!("Bearer {}", token(seed))));
+        if path == "/auth.refresh" {
+            assert!(request.body == json!({"refresh_token": token("refresh")}).to_string());
+        }
+    }
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn bound_device_can_keep_a_session_in_memory_with_persistence_disabled() {
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+        response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+    ]);
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Disabled)
+            .unwrap()
+            .with_device_scope("catalog", "shop", "local")
+            .unwrap()
+    };
+    let client = open();
+    client.invoke_public("auth.signin", &json!({})).unwrap();
+    client.clone().invoke("catalog.find", &json!({})).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert!(requests.recv().unwrap().authorization == Some(format!("Bearer {}", token("access"))));
+    assert_eq!(
+        open().invoke("catalog.find", &json!({})).unwrap_err().code,
+        "unauthenticated"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn device_signin_keeps_the_new_session_in_memory_when_storage_becomes_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for existing in [false, true] {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("chik-login-{}-{existing}", std::process::id()));
+        let mut next: serde_json::Value =
+            serde_json::from_str(&refresh_body("next-access", "next-refresh")).unwrap();
+        next["user_id"] = json!("user-2");
+        next["session_id"] = json!("session-2");
+        let mut responses = Vec::new();
+        if existing {
+            responses.push(response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("old-access", "old-refresh"),
+            ));
+            responses.push(response(
+                "HTTP/1.1 403 Forbidden",
+                r#"{"error":"forbidden"}"#,
+            ));
+            responses.push(response("HTTP/1.1 200 OK", r#"{"ok":true}"#));
+        }
+        responses.push(response("HTTP/1.1 200 OK", &next.to_string()));
+        responses.push(response("HTTP/1.1 200 OK", r#"{"ok":true}"#));
+        let fixture = dir.clone();
+        let (origin, requests) = serve_with(&responses, move |index| {
+            if index == if existing { 3 } else { 0 } {
+                std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        });
+        let open = || {
+            HttpTransport::new(&origin, None)
+                .unwrap()
+                .with_persist(client::Persist::Dir(dir.clone()))
+                .unwrap()
+                .with_device_scope("catalog", "shop", "staging")
+                .unwrap()
+        };
+        let client = open();
+        let input = json!({});
+        if existing {
+            client.invoke_public("auth.signin", &input).unwrap();
+            assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+            assert_eq!(
+                client
+                    .invoke_public("auth.signin", &input)
+                    .unwrap_err()
+                    .status,
+                Some(403)
+            );
+            assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+            open().invoke("catalog.find", &input).unwrap();
+            assert_eq!(
+                requests.recv().unwrap().authorization,
+                Some(format!("Bearer {}", token("old-access")))
+            );
+        }
+        let login = client.invoke_public("auth.signin", &input);
+        let protected = client::read_output::<serde_json::Value>(
+            &client.clone(),
+            "catalog.find",
+            &input,
+            "revision",
+            false,
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let restarted = open().invoke("catalog.find", &input);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+        assert!(login.is_ok(), "{login:?}");
+        let (_, metadata) = protected.unwrap();
+        assert!(!metadata.from_cache && metadata.stored_at.is_none());
+        assert_eq!(
+            requests.recv().unwrap().authorization,
+            Some(format!("Bearer {}", token("next-access")))
+        );
+        assert_eq!(restarted.unwrap_err().code, "unauthenticated");
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
+fn device_logout_preserves_server_rejection_during_memory_session_rotation() {
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let rejection = response("HTTP/1.1 401 Unauthorized", r#"{"error":"invalid_token"}"#);
+    let (origin, requests) = serve_with(
+        &[
+            response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+            rejection.clone(),
+            response("HTTP/1.1 200 OK", &refresh_body("rotated", "next-refresh")),
+            rejection,
+        ],
+        move |index| {
+            if index == 2 {
+                let _ = held.lock().unwrap().recv();
+            }
+        },
+    );
+    let client = HttpTransport::new(&origin, None)
+        .unwrap()
+        .with_persist(client::Persist::Disabled)
+        .unwrap()
+        .with_device_scope("catalog", "shop", "staging")
+        .unwrap();
+    client.invoke_public("auth.signin", &json!({})).unwrap();
+    let reader = client.clone();
+    let read = std::thread::spawn(move || reader.invoke("catalog.find", &json!({})));
+    for path in ["/auth.signin", "/catalog.find", "/auth.refresh"] {
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(request.path, path);
+    }
+    let logout = client.invoke("auth.logout", &json!({})).unwrap_err();
+    release.send(()).unwrap();
+
+    assert_eq!(
+        operation_status_and_code(logout),
+        (Some(401), "invalid_token".into())
+    );
+    assert_eq!(requests.recv().unwrap().path, "/auth.logout");
+    assert!(read.join().unwrap().is_err());
+    assert_eq!(
+        client.invoke("catalog.find", &json!({})).unwrap_err().code,
+        "unauthenticated"
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn device_logout_clears_previous_device_data_after_a_memory_only_login() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-memory-logout-{}", std::process::id()));
+    let mut next: serde_json::Value =
+        serde_json::from_str(&refresh_body("next-access", "next-refresh")).unwrap();
+    next["session_id"] = json!("session-2");
+    let fixture = dir.clone();
+    let (origin, requests) = serve_with(
+        &[
+            response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+            response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+            response("HTTP/1.1 200 OK", &next.to_string()),
+            response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+        ],
+        move |index| {
+            if index == 2 {
+                std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        },
+    );
+    let client = HttpTransport::new(&origin, None)
+        .unwrap()
+        .with_persist(client::Persist::Dir(dir.clone()))
+        .unwrap()
+        .with_device_scope("catalog", "shop", "staging")
+        .unwrap();
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    let (_, metadata) = client::read_output::<serde_json::Value>(
+        &client,
+        "catalog.find",
+        &input,
+        "revision",
+        false,
+    )
+    .unwrap();
+    assert!(metadata.stored_at.is_some());
+    let login = client.invoke_public("auth.signin", &input);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(login.unwrap()["session_id"], "session-2");
+    let logout = client.invoke("auth.logout", &input);
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let protected = client.invoke("catalog.find", &input);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(logout.unwrap()["status"], "ok");
+    assert!(snapshot["records"].as_array().unwrap().is_empty());
+    assert!(snapshot.get("reads").is_none());
+    assert_eq!(protected.unwrap_err().code, "unauthenticated");
+    for path in ["/auth.signin", "/catalog.find", "/auth.signin"] {
+        assert_eq!(requests.recv().unwrap().path, path);
+    }
+    let request = requests.recv().unwrap();
+    assert_eq!(request.path, "/auth.logout");
+    assert!(request.authorization == Some(format!("Bearer {}", token("next-access"))));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn device_logout_reports_cleanup_failure_and_preserves_server_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let open = |origin: &str, dir: std::path::PathBuf| {
+        HttpTransport::new(origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let input = json!({});
+    if let Some(origin) = std::env::var_os("CHIK_LOGOUT_TEST_ORIGIN") {
+        let dir = std::env::var_os("CHIK_LOGOUT_TEST_DIR").unwrap().into();
+        let client = open(origin.to_str().unwrap(), dir);
+        let error = client::read_output::<serde_json::Value>(
+            &client,
+            "catalog.find",
+            &input,
+            "revision",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "offline_storage_error");
+        assert_eq!(error.status, None);
+        return;
+    }
+
+    let mut session: serde_json::Value =
+        serde_json::from_str(&refresh_body("access", "refresh")).unwrap();
+    session["expires_at"] = json!("2099-01-01T00:00:00Z");
+    session["refresh_expires_at"] = json!("2099-01-02T00:00:00Z");
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &session.to_string()),
+        response("HTTP/1.1 200 OK", r#"{"items":[]}"#),
+        response("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+        response("HTTP/1.1 401 Unauthorized", r#"{"error":"invalid_token"}"#),
+        response("HTTP/1.1 200 OK", &refresh_body("rotated", "next-refresh")),
+        response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+    ]);
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-logout-cleanup-{}", std::process::id()));
+    let client = open(&origin, dir.clone());
+    client.invoke_public("auth.signin", &input).unwrap();
+    let (_, metadata) = client::read_output::<serde_json::Value>(
+        &client,
+        "catalog.find",
+        &input,
+        "revision",
+        false,
+    )
+    .unwrap();
+    assert!(metadata.stored_at.is_some());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = client.invoke("auth.logout", &input);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let blocked = client.invoke("catalog.find", &input);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "device_logout_reports_cleanup_failure_and_preserves_server_error",
+        ])
+        .env_clear()
+        .env("CHIK_LOGOUT_TEST_ORIGIN", &origin)
+        .env("CHIK_LOGOUT_TEST_DIR", &dir)
+        .output()
+        .unwrap();
+    let cleared = open(&origin, dir.clone()).invoke("auth.logout", &input);
+    let protected = open(&origin, dir.clone()).invoke("catalog.find", &input);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    let failed = failed.unwrap_err();
+    assert_eq!(failed.message, "device_storage_unavailable");
+    let remote = std::error::Error::source(&failed)
+        .and_then(|source| source.downcast_ref::<ClientError>())
+        .unwrap();
+    assert_eq!(remote.status, Some(403));
+    assert_eq!(remote.code, "forbidden");
+    assert_eq!(blocked.unwrap_err().message, "device_storage_unavailable");
+    assert_eq!(cleared.unwrap()["status"], "ok");
+    assert_eq!(protected.unwrap_err().code, "unauthenticated");
+    for path in [
+        "/auth.signin",
+        "/catalog.find",
+        "/auth.logout",
+        "/auth.logout",
+        "/auth.refresh",
+    ] {
+        assert_eq!(requests.recv().unwrap().path, path);
+    }
+    let retry = requests.recv().unwrap();
+    assert_eq!(retry.path, "/auth.logout");
+    assert!(retry.authorization == Some(format!("Bearer {}", token("rotated"))));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn failed_device_logout_blocks_independent_clients_until_cleanup_can_retry() {
+    check_failed_device_logout(LogoutFault::Snapshot);
+}
+
+#[test]
+#[cfg(unix)]
+fn device_logout_blocks_independent_clients_when_directory_initialization_fails() {
+    check_failed_device_logout(LogoutFault::Directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn device_logout_blocks_shared_storage_when_an_open_alias_is_unavailable() {
+    check_failed_device_logout(LogoutFault::OpenAlias);
+}
+
+#[cfg(unix)]
+#[test]
+fn device_logout_blocks_shared_storage_when_first_open_through_alias_fails() {
+    check_failed_device_logout(LogoutFault::ColdAlias);
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum LogoutFault {
+    Snapshot,
+    Directory,
+    OpenAlias,
+    ColdAlias,
+}
+
+#[cfg(unix)]
+fn check_failed_device_logout(fault: LogoutFault) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut session: serde_json::Value =
+        serde_json::from_str(&refresh_body("access", "refresh")).unwrap();
+    session["expires_at"] = json!("2099-01-01T00:00:00Z");
+    session["refresh_expires_at"] = json!("2099-01-02T00:00:00Z");
+    let mut responses = vec![
+        response("HTTP/1.1 200 OK", &session.to_string()),
+        response("HTTP/1.1 200 OK", r#"{"items":[1]}"#),
+    ];
+    if fault == LogoutFault::OpenAlias {
+        responses.push(response("HTTP/1.1 200 OK", r#"{"items":[1]}"#));
+    }
+    responses.push(response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#));
+    let (origin, requests) = serve(&responses);
+    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "chik-logout-unwritable-{}-{fault:?}",
+        std::process::id()
+    ));
+    let open = |dir: std::path::PathBuf| {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let input = json!({});
+    let read = |client: &HttpTransport| {
+        client::read_output::<serde_json::Value>(client, "catalog.find", &input, "revision", false)
+    };
+    let active = open(dir.clone());
+    active.invoke_public("auth.signin", &input).unwrap();
+    assert!(read(&active).unwrap().1.stored_at.is_some());
+
+    let alias = dir.join("alias");
+    std::fs::create_dir(&alias).unwrap();
+    let alias_client = open(alias.join(".."));
+    let lock = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .unwrap();
+    let permissions = |path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let failed_client = match fault {
+        LogoutFault::Snapshot => {
+            permissions(&lock, 0o400);
+            permissions(&dir, 0o500);
+            open(dir.clone())
+        }
+        LogoutFault::Directory => {
+            permissions(&dir, 0o770);
+            open(dir.clone())
+        }
+        LogoutFault::OpenAlias | LogoutFault::ColdAlias => {
+            if fault == LogoutFault::OpenAlias {
+                assert!(read(&alias_client).unwrap().1.stored_at.is_some());
+            }
+            permissions(&alias, 0o770);
+            alias_client
+        }
+    };
+    let failure = failed_client.invoke("auth.logout", &input).unwrap_err();
+    let alias_unavailable = matches!(fault, LogoutFault::OpenAlias | LogoutFault::ColdAlias);
+    if !alias_unavailable {
+        permissions(&dir, 0o700);
+        permissions(&lock, 0o600);
+    }
+
+    let active_read = read(&active);
+    let reopened = if alias_unavailable {
+        open(dir.clone())
+    } else {
+        open(alias.join(".."))
+    };
+    let reopened_read = read(&reopened);
+    let blocked_request = active.invoke("catalog.find", &input);
+    if matches!(fault, LogoutFault::Directory | LogoutFault::ColdAlias) {
+        let other = dir.join("other");
+        let unrelated = open(other).invoke("catalog.find", &input);
+        assert_eq!(unrelated.unwrap_err().code, "unauthenticated");
+    }
+    let cleanup = reopened.invoke("auth.logout", &input);
+    permissions(&alias, 0o700);
+    let protected = active.invoke("catalog.find", &input);
+    let alias_protected = open(alias.join("..")).invoke("catalog.find", &input);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(failure.message, "device_storage_unavailable");
+    assert_eq!(active_read.unwrap_err().code, "offline_storage_error");
+    assert_eq!(reopened_read.unwrap_err().code, "offline_storage_error");
+    assert_eq!(
+        blocked_request.unwrap_err().message,
+        "device_storage_unavailable"
+    );
+    assert_eq!(cleanup.unwrap()["status"], "ok");
+    assert_eq!(protected.unwrap_err().code, "unauthenticated");
+    assert_eq!(alias_protected.unwrap_err().code, "unauthenticated");
+    let mut paths = vec!["/auth.signin", "/catalog.find"];
+    if fault == LogoutFault::OpenAlias {
+        paths.push("/catalog.find");
+    }
+    paths.push("/auth.logout");
+    for path in paths {
+        assert_eq!(requests.recv().unwrap().path, path);
+    }
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn device_logout_refreshes_an_expired_session_when_cleanup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "chik-logout-readonly-refresh-{}",
+        std::process::id()
+    ));
+    let fixture = dir.clone();
+    let sibling = Arc::new(std::sync::OnceLock::<HttpTransport>::new());
+    let observer = sibling.clone();
+    let (origin, requests) = serve_with(
+        &[
+            response("HTTP/1.1 200 OK", &refresh_body("access", "refresh")),
+            response("HTTP/1.1 401 Unauthorized", r#"{"error":"invalid_token"}"#),
+            response("HTTP/1.1 200 OK", &refresh_body("rotated", "next-refresh")),
+            response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+        ],
+        move |index| {
+            if index == 2 {
+                std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let error = observer
+                    .get()
+                    .unwrap()
+                    .invoke("catalog.find", &json!({}))
+                    .unwrap_err();
+                assert_eq!(error.message, "device_storage_unavailable");
+            }
+        },
+    );
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    assert!(sibling.set(open()).is_ok());
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = client.invoke("auth.logout", &input);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let failed = failed.unwrap_err();
+    assert_eq!(failed.message, "device_storage_unavailable");
+    assert_eq!(failed.status, Some(200));
+    for path in ["/auth.signin", "/auth.logout", "/auth.refresh"] {
+        assert_eq!(requests.recv().unwrap().path, path);
+    }
+    let retry = requests.recv().unwrap();
+    assert_eq!(retry.path, "/auth.logout");
+    assert!(retry.authorization == Some(format!("Bearer {}", token("rotated"))));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn rejecting_a_device_login_does_not_restore_a_concurrent_logout() {
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let (origin, requests) = serve_with(
+        &[
+            response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("old-access", "old-refresh"),
+            ),
+            response("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+            response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+        ],
+        move |index| {
+            if index == 1 {
+                held.lock().unwrap().recv().unwrap();
+            }
+        },
+    );
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-login-logout-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let signin = std::thread::spawn(move || client.invoke_public("auth.signin", &json!({})));
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let logout = open().invoke("auth.logout", &input);
+    release.send(()).unwrap();
+    assert_eq!(signin.join().unwrap().unwrap_err().status, Some(403));
+    assert!(logout.is_ok(), "{logout:?}");
+    assert_eq!(requests.recv().unwrap().path, "/auth.logout");
+    let protected = open().invoke("catalog.find", &input).unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(protected.code, "unauthenticated");
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn rejecting_an_older_device_login_cannot_replace_a_newer_login() {
+    let (reject, rejected) = std::sync::mpsc::channel();
+    let (accept, accepted) = std::sync::mpsc::channel();
+    let rejected = Mutex::new(rejected);
+    let accepted = Mutex::new(accepted);
+    let (origin, requests) = serve_with(
+        &[
+            response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("old-access", "old-refresh"),
+            ),
+            response("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+            response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("new-access", "new-refresh"),
+            ),
+            response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+        ],
+        move |index| match index {
+            1 => rejected.lock().unwrap().recv().unwrap(),
+            2 => accepted.lock().unwrap().recv().unwrap(),
+            _ => {}
+        },
+    );
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-login-race-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let older = open();
+    older.invoke_public("auth.signin", &json!({})).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let stale = std::thread::spawn(move || older.invoke_public("auth.signin", &json!({})));
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let newer = open();
+    let current = std::thread::spawn(move || newer.invoke_public("auth.signin", &json!({})));
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    reject.send(()).unwrap();
+    assert_eq!(stale.join().unwrap().unwrap_err().status, Some(403));
+    accept.send(()).unwrap();
+    let result = current.join().unwrap();
+    if result.is_ok() {
+        open().invoke("catalog.find", &json!({})).unwrap();
+        assert_eq!(
+            requests.recv().unwrap().authorization,
+            Some(format!("Bearer {}", token("new-access")))
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn rejecting_a_device_login_does_not_restore_an_unconfirmed_refresh() {
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let (origin, requests) = serve_with(
+        &[
+            response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("old-access", "old-refresh"),
+            ),
+            response("HTTP/1.1 401 Unauthorized", r#"{"error":"invalid_token"}"#),
+            response(
+                "HTTP/1.1 200 OK",
+                &refresh_body("rotated-access", "rotated-refresh"),
+            ),
+            response("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+        ],
+        move |index| {
+            if index == 2 {
+                held.lock().unwrap().recv().unwrap();
+            }
+        },
+    );
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-login-refresh-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let refresh = std::thread::spawn(move || client.invoke("catalog.find", &json!({})));
+    assert_eq!(requests.recv().unwrap().path, "/catalog.find");
+    assert_eq!(requests.recv().unwrap().path, "/auth.refresh");
+    let signin = open().invoke_public("auth.signin", &input);
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    release.send(()).unwrap();
+    assert_eq!(signin.unwrap_err().status, Some(403));
+    assert_eq!(refresh.join().unwrap().unwrap_err().code, "unauthenticated");
+    let protected = open().invoke("catalog.find", &input).unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(protected.code, "unauthenticated");
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn uncertain_device_signin_does_not_restore_the_previous_account() {
+    let (origin, requests) = serve(&[
+        response(
+            "HTTP/1.1 200 OK",
+            &refresh_body("old-access", "old-refresh"),
+        ),
+        response(
+            "HTTP/1.1 503 Service Unavailable",
+            r#"{"error":"unavailable"}"#,
+        ),
+    ]);
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-uncertain-login-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    let input = json!({});
+    client.invoke_public("auth.signin", &input).unwrap();
+    let signin = client.invoke_public("auth.signin", &input).unwrap_err();
+    let protected = open().invoke("catalog.find", &input).unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(signin.status, Some(503));
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert_eq!(protected.code, "unauthenticated");
+}
+
+#[test]
+fn offline_read_restores_validated_output_and_preserves_server_rejection() {
+    let mut credentials: serde_json::Value =
+        serde_json::from_str(&refresh_body("access", "refresh")).unwrap();
+    credentials["expires_at"] = json!("2099-01-01T00:00:00Z");
+    credentials["refresh_expires_at"] = json!("2099-01-02T00:00:00Z");
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &credentials.to_string()),
+        response("HTTP/1.1 200 OK", r#"{"items":[],"undeclared":"discard"}"#),
+        response("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+    ]);
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-read-{}", std::process::id()));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "local")
+            .unwrap()
+    };
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Output {
+        items: Vec<String>,
+    }
+    let read = |transport: &HttpTransport, input| {
+        client::read_output::<Output>(transport, "catalog.find", &input, "revision", false)
+            .map(|(value, metadata)| (value.items, metadata))
+    };
+    let client = open();
+    client.invoke_public("auth.signin", &json!({})).unwrap();
+    let (items, online) = read(&client, json!({"b": 1, "a": 2})).unwrap();
+    assert!(items.is_empty());
+    assert!(!online.from_cache && !online.pending && online.stored_at.is_some());
+    assert_eq!(
+        read(&client, json!({"a": 2, "b": 1})).unwrap_err().status,
+        Some(403)
+    );
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert_eq!(requests.recv().unwrap().path, "/catalog.find");
+    assert_eq!(requests.recv().unwrap().path, "/catalog.find");
+    drop(client);
+    let reopened = open();
+    let (items, cached) = read(&reopened, json!({"a": 2, "b": 1})).unwrap();
+    assert!(items.is_empty());
+    assert!(cached.from_cache && !cached.pending);
+    assert_eq!(cached.stored_at, online.stored_at);
+    assert_eq!(
+        read(&reopened, json!({"a": 3})).unwrap_err().code,
+        "offline_cache_miss"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_device_read_does_not_recreate_state_after_logout() {
+    let mut credentials: serde_json::Value =
+        serde_json::from_str(&refresh_body("access", "refresh")).unwrap();
+    credentials["expires_at"] = json!("2099-01-01T00:00:00Z");
+    credentials["refresh_expires_at"] = json!("2099-01-02T00:00:00Z");
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let (origin, requests) = serve_with(
+        &[
+            response("HTTP/1.1 200 OK", &credentials.to_string()),
+            response("HTTP/1.1 200 OK", r#"{"label":"old"}"#),
+            response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#),
+        ],
+        move |index| {
+            if index == 1 {
+                held.lock().unwrap().recv().unwrap();
+            }
+        },
+    );
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chik-late-read-{}", std::process::id()));
+    let client = HttpTransport::new(&origin, None)
+        .unwrap()
+        .with_persist(client::Persist::Dir(dir.clone()))
+        .unwrap()
+        .with_device_scope("catalog", "shop", "local")
+        .unwrap();
+    client.invoke_public("auth.signin", &json!({})).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    let reader = client.clone();
+    let pending = std::thread::spawn(move || {
+        client::read_output::<serde_json::Value>(
+            &reader,
+            "catalog.find",
+            &json!({}),
+            "revision",
+            false,
+        )
+    });
+    assert_eq!(requests.recv().unwrap().path, "/catalog.find");
+    client.invoke("auth.logout", &json!({})).unwrap();
+    assert_eq!(requests.recv().unwrap().path, "/auth.logout");
+    release.send(()).unwrap();
+    assert_eq!(pending.join().unwrap().unwrap_err().code, "unauthenticated");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn incomplete_store_record_is_not_an_empty_session() {
     let (origin, requests) = serve(&[]);
     let store = MemoryStore::new(&origin, credentials("access", "refresh"));
@@ -760,14 +1702,15 @@ fn unknown_refresh_blocks_later_calls_on_the_same_store() {
                 "HTTP/1.1 200 OK",
                 &refresh_body("rotated", "rotated_refresh"),
             ),
-            Some(ClientError {
-                operation_error: Some(client::OperationError {
+            Some({
+                let mut error = ClientError::new("unauthenticated", None, false);
+                error.operation_error = Some(client::OperationError {
                     code: "invalid_token".into(),
                     status: 401,
                     response_message: None,
                     fields: Vec::new(),
-                }),
-                ..ClientError::new("unauthenticated", None, false)
+                });
+                error
             }),
         ),
     ] {

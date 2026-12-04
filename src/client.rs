@@ -23,6 +23,9 @@ use std::time::Duration;
 )]
 #[path = "device.rs"]
 pub(crate) mod device;
+#[path = "client/offline.rs"]
+mod offline;
+pub use offline::ReadMetadata;
 
 /// Selects persistence for a generated client's device state.
 ///
@@ -85,7 +88,10 @@ pub struct ClientError {
     pub outcome_unknown: bool,
     pub operation_error: Option<OperationError>,
     pub message: String,
+    /// The storage failure category when the code is `offline_storage_error`.
+    pub reason: Option<&'static str>,
     pub(crate) cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    connection_lost: bool,
 }
 
 impl ClientError {
@@ -96,7 +102,9 @@ impl ClientError {
             outcome_unknown,
             operation_error: None,
             message: code.into(),
+            reason: None,
             cause: None,
+            connection_lost: false,
         }
     }
 
@@ -143,8 +151,10 @@ impl ClientError {
             status: Some(error.status),
             outcome_unknown: false,
             message: error.to_string(),
+            reason: None,
             operation_error: Some(error),
             cause: None,
+            connection_lost: false,
         }
     }
 }
@@ -157,6 +167,7 @@ impl fmt::Debug for ClientError {
             .field("status", &self.status)
             .field("outcome_unknown", &self.outcome_unknown)
             .field("operation_error", &self.operation_error)
+            .field("reason", &self.reason)
             .field("message", &self.message)
             .finish_non_exhaustive()
     }
@@ -214,6 +225,38 @@ pub trait Transport: Send + Sync {
     fn invoke_public(&self, operation: &str, input: &Value) -> Result<Value, ClientError> {
         self.invoke(operation, input)
     }
+
+    #[doc(hidden)]
+    fn invoke_offline_disabled(
+        &self,
+        operation: &str,
+        input: &Value,
+        public: bool,
+    ) -> Result<Value, ClientError> {
+        if public {
+            self.invoke_public(operation, input)
+        } else {
+            self.invoke(operation, input)
+        }
+    }
+
+    #[doc(hidden)]
+    fn invoke_offline_read(
+        &self,
+        operation: &str,
+        input: &Value,
+        _revision: &str,
+        public: bool,
+        decode: &mut dyn FnMut(Value) -> Result<Value, ClientError>,
+    ) -> Result<ReadMetadata, ClientError> {
+        let value = if public {
+            self.invoke_public(operation, input)?
+        } else {
+            self.invoke(operation, input)?
+        };
+        decode(value)?;
+        Ok(ReadMetadata::default())
+    }
 }
 
 impl Transport for HttpTransport {
@@ -222,17 +265,17 @@ impl Transport for HttpTransport {
     }
 
     fn realtime_renewal(&self, renew: bool) -> Result<Option<Duration>, ClientError> {
-        let Some(store) = &self.session else {
+        let Some(store) = self.session_store()? else {
             return Ok(None);
         };
-        let credentials = store.credentials();
+        let credentials = store.credentials()?;
         let expires = crate::date_time::parse_rfc3339(&credentials.expires_at)
             .ok_or_else(|| ClientError::new("unauthenticated", None, false))?;
         let delay = Duration::try_from(expires - time::OffsetDateTime::now_utc())
             .unwrap_or_default()
             .saturating_sub(Duration::from_secs(60));
         if renew && delay.is_zero() {
-            let updated = self.refresh_session(store, &credentials)?;
+            let updated = self.refresh_session(&store, &credentials)?;
             if updated.expires_at == credentials.expires_at {
                 return Err(ClientError::new("internal", None, false));
             }
@@ -244,10 +287,37 @@ impl Transport for HttpTransport {
     fn invoke_public(&self, operation: &str, input: &Value) -> Result<Value, ClientError> {
         self.invoke_operation(operation, input, true)
     }
+
+    fn invoke_offline_disabled(
+        &self,
+        operation: &str,
+        input: &Value,
+        public: bool,
+    ) -> Result<Value, ClientError> {
+        self.invoke_operation(operation, input, public)
+            .map_err(|mut error| {
+                if error.connection_lost {
+                    error.code = "offline_unavailable".into();
+                    error.message = "This operation is unavailable offline.".into();
+                }
+                error
+            })
+    }
+
+    fn invoke_offline_read(
+        &self,
+        operation: &str,
+        input: &Value,
+        revision: &str,
+        public: bool,
+        decode: &mut dyn FnMut(Value) -> Result<Value, ClientError>,
+    ) -> Result<ReadMetadata, ClientError> {
+        self.read_offline(operation, input, revision, public, decode)
+    }
 }
 
 /// The rotating credential bundle a session store persists.
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 pub struct SessionCredentials {
     pub access_token: String,
     pub refresh_token: String,
@@ -353,6 +423,14 @@ impl MemoryStore {
         self.credentials.lock().expect("session store").clone()
     }
 
+    fn take(&self) -> SessionCredentials {
+        self.credentials
+            .lock()
+            .expect("session store")
+            .take()
+            .unwrap_or_else(SessionCredentials::empty)
+    }
+
     /// Replaces the current record after validating its credential pair.
     pub fn write(&self, credentials: SessionCredentials) -> Result<(), ClientError> {
         if !valid_token(&credentials.access_token) || !valid_token(&credentials.refresh_token) {
@@ -410,6 +488,76 @@ impl SessionStore for MemoryStore {
     }
 }
 
+enum SessionBackend {
+    Custom(Arc<dyn SessionStore>),
+    Device(Arc<device::Device>),
+}
+
+struct LogoutSession {
+    credentials: SessionCredentials,
+    can_refresh: bool,
+    cleanup: Result<(), ClientError>,
+}
+
+impl SessionBackend {
+    fn is_device(&self) -> bool {
+        matches!(self, Self::Device(_))
+    }
+
+    fn origin(&self) -> String {
+        match self {
+            Self::Custom(store) => store.bound_origin(),
+            Self::Device(store) => store.scope.origin.clone(),
+        }
+    }
+
+    fn credentials(&self) -> Result<SessionCredentials, ClientError> {
+        match self {
+            Self::Custom(store) => Ok(store.credentials()),
+            Self::Device(store) => store.read()?.credentials(),
+        }
+    }
+
+    fn refresh(
+        &self,
+        rotating: &SessionCredentials,
+        operation: &mut dyn FnMut(SessionCredentials) -> Result<SessionCredentials, ClientError>,
+    ) -> Result<SessionCredentials, ClientError> {
+        let store = match self {
+            Self::Custom(store) => return store.refresh(operation),
+            Self::Device(store) => store,
+        };
+        let state = store.read()?;
+        let credentials = state.credentials()?;
+        rotating.require_same_session(&credentials)?;
+        if rotating.access_token != credentials.access_token {
+            return operation(credentials);
+        }
+        let key = device::session_key();
+        let mut state = store
+            .claim_refresh(state.generation, &key)?
+            .ok_or_else(session_refresh_failed)?;
+        let updated = operation(credentials)?;
+        state.refreshing.remove(&key);
+        state.records.insert(
+            key,
+            serde_json::to_vec(&updated).map_err(|_| device::error("corrupt"))?,
+        );
+        if !store.replace(state.generation, state)? {
+            return Err(session_refresh_failed());
+        }
+        Ok(updated)
+    }
+
+    fn clear(&self, expected: &SessionCredentials) -> Result<(), ClientError> {
+        match self {
+            Self::Custom(store) => store.clear(expected),
+            Self::Device(store) => return store.clear_session(expected),
+        }
+        Ok(())
+    }
+}
+
 /// Shared client runtime behind generated Rust SDKs.
 #[derive(Clone)]
 pub struct HttpTransport {
@@ -417,7 +565,9 @@ pub struct HttpTransport {
     origin: String,
     bearer: Option<String>,
     session: Option<Arc<dyn SessionStore>>,
+    scoped_memory: Option<Arc<MemoryStore>>,
     persist: Option<Persist>,
+    device_scope: Option<device::Scope>,
     device: Arc<Mutex<Option<Arc<device::Device>>>>,
 }
 
@@ -446,7 +596,9 @@ impl HttpTransport {
             origin,
             bearer: None,
             session: None,
+            scoped_memory: None,
             persist: None,
+            device_scope: None,
             device: Arc::new(Mutex::new(None)),
         })
     }
@@ -464,6 +616,7 @@ impl HttpTransport {
         let mut copy = self.clone();
         copy.bearer = Some(token.to_owned());
         copy.session = None;
+        copy.scoped_memory = None;
         copy.persist = Some(Persist::Disabled);
         copy.device = Arc::new(Mutex::new(None));
         Ok(copy)
@@ -473,10 +626,11 @@ impl HttpTransport {
     /// refreshes invalid credentials once per operation call.
     pub fn with_session(&self, store: Arc<dyn SessionStore>) -> Result<Self, ClientError> {
         let credentials = store.credentials();
-        self.guard_store_credentials(&store, &credentials)?;
+        self.guard_store_credentials(store.bound_origin(), &credentials)?;
         let mut copy = self.clone();
         copy.bearer = None;
         copy.session = Some(store);
+        copy.scoped_memory = None;
         copy.persist = Some(Persist::Disabled);
         copy.device = Arc::new(Mutex::new(None));
         Ok(copy)
@@ -484,6 +638,13 @@ impl HttpTransport {
 
     /// Returns a copy with the selected device persistence policy.
     /// Device preparation waits for trusted generated ownership bindings.
+    ///
+    /// After logout, blocking access to the previous session and its local data
+    /// across restarts requires persisting a logout marker or an empty snapshot.
+    /// If every local write fails, logout returns a storage error and blocks
+    /// access to the previous session and its local data for all clients sharing
+    /// that storage scope in the current process until cleanup succeeds. The
+    /// server ends the remote session if revocation succeeds.
     pub fn with_persist(&self, persist: Persist) -> Result<Self, ClientError> {
         let persist = match persist {
             Persist::Dir(path) => {
@@ -508,13 +669,50 @@ impl HttpTransport {
         }
         copy.persist = Some(persist);
         copy.device = Arc::new(Mutex::new(None));
+        copy.prepare_scoped_memory()?;
         Ok(copy)
     }
 
-    #[allow(
-        dead_code,
-        reason = "Generated ownership bindings are supplied separately."
-    )]
+    /// Attaches the application, project, and environment from generated SDK settings.
+    #[doc(hidden)]
+    pub fn with_device_scope(
+        &self,
+        app: &str,
+        project: &str,
+        environment: &str,
+    ) -> Result<Self, ClientError> {
+        if environment.is_empty() {
+            return Err(device::error("corrupt"));
+        }
+        let scope = device::Scope {
+            app: app.into(),
+            origin: self.origin.clone(),
+            project: project.into(),
+            environment: environment.into(),
+        };
+        scope.bytes()?;
+        let mut copy = self.clone();
+        if self.device_scope.as_ref() != Some(&scope) {
+            copy.device = Arc::new(Mutex::new(None));
+            copy.device_scope = Some(scope);
+            copy.prepare_scoped_memory()?;
+        }
+        Ok(copy)
+    }
+
+    fn prepare_scoped_memory(&mut self) -> Result<(), ClientError> {
+        self.scoped_memory = if self.device_scope.is_some()
+            && self.bearer.is_none()
+            && self.session.is_none()
+            && self.persist == Some(Persist::Disabled)
+        {
+            Some(Arc::new(MemoryStore::new(&self.origin, None)?))
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     pub(crate) fn device_store(
         &self,
         scope: device::Scope,
@@ -551,6 +749,25 @@ impl HttpTransport {
         Ok(Some(store))
     }
 
+    fn session_store(&self) -> Result<Option<SessionBackend>, ClientError> {
+        if let Some(store) = self.session.as_ref() {
+            return Ok(Some(SessionBackend::Custom(store.clone())));
+        }
+        if let Some(store) = self.scoped_memory.as_ref() {
+            return Ok(Some(SessionBackend::Custom(store.clone())));
+        }
+        let Some(scope) = self.device_scope.as_ref() else {
+            return Ok(None);
+        };
+        let Some(device) = self.device_store(scope.clone())? else {
+            return Ok(None);
+        };
+        Ok(Some(match device.memory_session()? {
+            Some(store) => SessionBackend::Custom(store),
+            None => SessionBackend::Device(device),
+        }))
+    }
+
     /// Invokes one declared operation and returns the JSON response value.
     pub fn invoke(&self, operation: &str, input: &Value) -> Result<Value, ClientError> {
         self.invoke_operation(operation, input, false)
@@ -564,43 +781,107 @@ impl HttpTransport {
     ) -> Result<Value, ClientError> {
         #[cfg(feature = "conformance")]
         conformance::emit(conformance::Event::Entered);
-        let Some(store) = self.session.as_ref() else {
+        if operation == "auth.logout"
+            && self.session.is_none()
+            && self.bearer.is_none()
+            && let Some(scope) = self.device_scope.as_ref()
+        {
+            if let Some(store) = self.scoped_memory.as_ref() {
+                return self.invoke_runtime_logout(
+                    input,
+                    public,
+                    LogoutSession {
+                        credentials: store.take(),
+                        can_refresh: true,
+                        cleanup: Ok(()),
+                    },
+                );
+            }
+            if let Some(device) =
+                self.device_store_with(scope.clone(), device::Device::open_for_logout)?
+            {
+                return device.with_logout(public, |logout| {
+                    self.invoke_runtime_logout(input, public, logout)
+                });
+            }
+        }
+        let Some(store) = self.session_store()? else {
             return self
                 .invoke_once(operation, input, self.bearer.as_deref(), None)
                 .map(|(value, _)| value);
         };
-        let mut credentials = store.credentials();
-        self.guard_store_credentials(store, &credentials)?;
+        let credentials = store.credentials()?;
+        self.invoke_session_operation(operation, input, public, &store, credentials)
+    }
+
+    fn invoke_runtime_logout(
+        &self,
+        input: &Value,
+        public: bool,
+        logout: LogoutSession,
+    ) -> Result<Value, ClientError> {
+        let LogoutSession {
+            mut credentials,
+            can_refresh,
+            cleanup,
+        } = logout;
         let empty = credentials.is_empty();
         if empty && !public {
+            cleanup?;
             return Err(invalid_token_error());
         }
-        let token =
-            (!empty && operation != REFRESH_OPERATION).then_some(credentials.access_token.as_str());
-        let result = self.invoke_once(operation, input, token, None);
-        let (value, status) = match result {
-            Err(error)
-                if !empty
-                    && operation != REFRESH_OPERATION
-                    && error.operation_error.as_ref().is_some_and(|error| {
-                        error.status == 401 && error.code == "invalid_token"
-                    }) =>
-            {
-                #[cfg(feature = "conformance")]
-                conformance::emit(conformance::Event::OriginalRejected {
-                    access_token: credentials.access_token.clone(),
-                });
-                credentials = self.refresh_session(store, &credentials)?;
-                self.invoke_once(operation, input, Some(&credentials.access_token), None)
+        let result = if !empty && can_refresh {
+            // Keep rotated logout credentials out of the active session store.
+            let store = SessionBackend::Custom(Arc::new(MemoryStore::new(
+                &self.origin,
+                Some(credentials.clone()),
+            )?));
+            self.invoke_with_refresh("auth.logout", input, &store, &mut credentials)
+        } else {
+            let token = (!empty).then_some(credentials.access_token.as_str());
+            self.invoke_once("auth.logout", input, token, None)
+        };
+        if let Err(mut error) = cleanup {
+            match result {
+                Ok((_, status)) => error.status = Some(status),
+                Err(remote) => error.cause = Some(Arc::new(remote)),
             }
-            other => other,
-        }?;
-        if operation == "auth.logout" && value["status"].as_str() == Some("ok") {
-            store.clear(&credentials);
+            return Err(error);
         }
-        if public
-            && (operation == "auth.signin"
-                || operation == "auth.signup" && value.get("access_token").is_some())
+        result.map(|(value, _)| value)
+    }
+
+    fn invoke_session_operation(
+        &self,
+        operation: &str,
+        input: &Value,
+        public: bool,
+        store: &SessionBackend,
+        mut credentials: SessionCredentials,
+    ) -> Result<Value, ClientError> {
+        self.guard_store_credentials(store.origin(), &credentials)?;
+        if credentials.is_empty() && !public {
+            return Err(invalid_token_error());
+        }
+        let runtime_owned = self.session.is_none();
+        let signs_in = public
+            && (matches!(operation, "auth.signin" | "auth.signup")
+                || runtime_owned
+                    && matches!(
+                        operation,
+                        "auth.verify_email" | "auth.identity" | "auth.poll_device_authorization"
+                    ));
+        if signs_in && let SessionBackend::Device(device) = store {
+            return self.invoke_device_login(device, operation, input, credentials);
+        }
+        let (value, status) =
+            self.invoke_with_refresh(operation, input, store, &mut credentials)?;
+        if operation == "auth.logout" && value["status"].as_str() == Some("ok") {
+            store.clear(&credentials)?;
+        }
+        if signs_in
+            && let SessionBackend::Custom(store) = store
+            && (operation == "auth.signin" || value.get("access_token").is_some())
         {
             let signed_in = read_credentials(&value, "invalid operation response field").map_err(
                 |mut error| {
@@ -625,19 +906,130 @@ impl HttpTransport {
         Ok(value)
     }
 
+    fn invoke_with_refresh(
+        &self,
+        operation: &str,
+        input: &Value,
+        store: &SessionBackend,
+        credentials: &mut SessionCredentials,
+    ) -> Result<(Value, u16), ClientError> {
+        let token = (!credentials.is_empty() && operation != REFRESH_OPERATION)
+            .then_some(credentials.access_token.as_str());
+        match self.invoke_once(operation, input, token, None) {
+            Err(rejected)
+                if token.is_some()
+                    && rejected.operation_error.as_ref().is_some_and(|error| {
+                        error.status == 401 && error.code == "invalid_token"
+                    }) =>
+            {
+                #[cfg(feature = "conformance")]
+                conformance::emit(conformance::Event::OriginalRejected {
+                    access_token: credentials.access_token.clone(),
+                });
+                *credentials = self
+                    .refresh_session(store, credentials)
+                    .map_err(|mut error| {
+                        if self.session.is_none()
+                            && operation == "auth.logout"
+                            && error.status.is_none()
+                            && error.code == "unauthenticated"
+                            && !error.outcome_unknown
+                        {
+                            return rejected;
+                        }
+                        error.connection_lost = false;
+                        error
+                    })?;
+                self.invoke_once(operation, input, Some(&credentials.access_token), None)
+            }
+            result => result,
+        }
+    }
+
+    fn invoke_device_login(
+        &self,
+        device: &device::Device,
+        operation: &str,
+        input: &Value,
+        credentials: SessionCredentials,
+    ) -> Result<Value, ClientError> {
+        let previous = device.read()?;
+        if previous.credentials()? != credentials {
+            return Err(invalid_token_error());
+        }
+        let mut generation = previous.generation;
+        let replacing = !credentials.is_empty();
+        let can_restore = replacing && previous.refreshing.is_empty();
+        if replacing || previous.login_pending {
+            // Keep old credentials available only for logout and supersede an older login.
+            let mut pending = previous.clone();
+            pending.login_pending = true;
+            if !device.replace(generation, pending)? {
+                return Err(invalid_token_error());
+            }
+            generation += 1;
+        }
+        let result = self.invoke_once(
+            operation,
+            input,
+            replacing.then_some(credentials.access_token.as_str()),
+            None,
+        );
+        let (value, status) = match result {
+            Ok((value, _)) if operation != "auth.signin" && value.get("access_token").is_none() => {
+                if can_restore && !device.replace(generation, previous)? {
+                    return Err(invalid_token_error());
+                }
+                return Ok(value);
+            }
+            Ok(response) => response,
+            Err(mut error) => {
+                if can_restore
+                    && !error.outcome_unknown
+                    && error
+                        .status
+                        .is_none_or(|status| (400..500).contains(&status))
+                    && let Err(storage_error) = device.replace(generation, previous)
+                {
+                    error.cause = Some(Arc::new(storage_error));
+                }
+                return Err(error);
+            }
+        };
+        let signed_in =
+            read_credentials(&value, "invalid operation response field").map_err(|mut error| {
+                error.status = Some(status);
+                error
+            })?;
+        let mut next = device::Snapshot::default();
+        next.records.insert(
+            device::session_key(),
+            serde_json::to_vec(&signed_in).map_err(|_| device::error("corrupt"))?,
+        );
+        device.save_login(generation, next, signed_in)?;
+        Ok(value)
+    }
+
     fn refresh_session(
         &self,
-        store: &Arc<dyn SessionStore>,
+        store: &SessionBackend,
         original: &SessionCredentials,
     ) -> Result<SessionCredentials, ClientError> {
-        let current = store.credentials();
-        self.guard_store_credentials(store, &current)?;
+        let current = store.credentials()?;
+        self.guard_store_credentials(store.origin(), &current)?;
         original.require_same_session(&current)?;
         if current.access_token != original.access_token {
             return Ok(current);
         }
         let refresh_token = current.refresh_token.clone();
-        let refreshes = store_flights(store);
+        let custom_flights;
+        let refreshes = match store {
+            SessionBackend::Custom(store) => {
+                custom_flights = store_flights(store);
+                custom_flights.as_ref()
+            }
+            SessionBackend::Device(device) => &device.refreshes,
+        };
         let mut leader = false;
         let flight = {
             let mut flights = refreshes.map.lock().expect("refresh flight map");
@@ -689,15 +1081,15 @@ impl HttpTransport {
             outcome?;
         }
         flight.result()?;
-        let current = store.credentials();
-        self.guard_store_credentials(store, &current)?;
+        let current = store.credentials()?;
+        self.guard_store_credentials(store.origin(), &current)?;
         original.require_same_session(&current)?;
         Ok(current)
     }
 
     fn run_refresh(
         &self,
-        store: &Arc<dyn SessionStore>,
+        store: &SessionBackend,
         current: &SessionCredentials,
         original: &SessionCredentials,
         confirmed_rejection: &mut bool,
@@ -706,9 +1098,9 @@ impl HttpTransport {
         let mut refresh_rejected = false;
         let mut callback_error = None;
         let mut attempted_token = None;
-        let outcome = store.refresh(&mut |latest| {
+        let outcome = store.refresh(current, &mut |latest| {
             let result = (|| {
-                self.guard_store_credentials(store, &latest)?;
+                self.guard_store_credentials(store.origin(), &latest)?;
                 original.require_same_session(&latest)?;
                 rejected = latest.clone();
                 if latest.access_token != original.access_token {
@@ -748,7 +1140,7 @@ impl HttpTransport {
         });
         match outcome {
             Ok(refreshed) => {
-                self.guard_store_credentials(store, &refreshed)?;
+                self.guard_store_credentials(store.origin(), &refreshed)?;
                 original.require_same_session(&refreshed)?;
                 if let Some(fingerprint) = attempted_token {
                     blocked_refresh_tokens()
@@ -758,9 +1150,9 @@ impl HttpTransport {
                 }
                 Ok(refreshed.access_token)
             }
-            Err(_) => {
+            Err(error) => {
                 if refresh_rejected {
-                    store.clear(&rejected);
+                    store.clear(&rejected)?;
                     *confirmed_rejection = true;
                     if let Some(fingerprint) = attempted_token {
                         blocked_refresh_tokens()
@@ -768,6 +1160,9 @@ impl HttpTransport {
                             .expect("refresh token gate")
                             .remove(&fingerprint);
                     }
+                }
+                if callback_error.is_none() && store.is_device() {
+                    return Err(error);
                 }
                 Err(callback_error.unwrap_or_else(|| {
                     let mut error = session_refresh_failed();
@@ -816,6 +1211,19 @@ impl HttpTransport {
                     "Could not complete the request. Check your connection and confirm the operation outcome before trying again.".into(),
                 );
                 if matches!(error, ureq::Error::Timeout(_)) { failure.code = "deadline_exceeded".into(); }
+                failure.connection_lost = match error {
+                    ureq::Error::HostNotFound => true,
+                    ureq::Error::Io(error) => matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NetworkDown
+                            | std::io::ErrorKind::NetworkUnreachable
+                            | std::io::ErrorKind::HostUnreachable
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::TimedOut
+                    ),
+                    _ => false,
+                };
                 failure.outcome_unknown = true;
                 failure
             })?;
@@ -943,10 +1351,10 @@ impl HttpTransport {
     /// send its credentials to any other deployment origin.
     fn guard_store_credentials(
         &self,
-        store: &Arc<dyn SessionStore>,
+        origin: String,
         credentials: &SessionCredentials,
     ) -> Result<(), ClientError> {
-        let bound = validate_origin(&store.bound_origin())?;
+        let bound = validate_origin(&origin)?;
         if bound != self.origin {
             return Err(ClientError::local(
                 "session store is bound to a different origin".into(),
@@ -1030,6 +1438,28 @@ pub fn encode_input<T: serde::Serialize>(input: &T) -> Result<Value, ClientError
 pub fn decode_output<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ClientError> {
     serde_json::from_value(value)
         .map_err(|_| ClientError::local("invalid operation response field".into()))
+}
+
+#[doc(hidden)]
+pub fn read_output<T: serde::de::DeserializeOwned + serde::Serialize>(
+    transport: &dyn Transport,
+    operation: &str,
+    input: &Value,
+    revision: &str,
+    public: bool,
+) -> Result<(T, ReadMetadata), ClientError> {
+    let mut output = None;
+    let metadata =
+        transport.invoke_offline_read(operation, input, revision, public, &mut |wire| {
+            let decoded = decode_output::<T>(wire)?;
+            let declared = serde_json::to_value(&decoded)
+                .map_err(|_| ClientError::local("invalid operation response field".into()))?;
+            output = Some(decoded);
+            Ok(declared)
+        })?;
+    let output =
+        output.ok_or_else(|| ClientError::local("invalid operation response field".into()))?;
+    Ok((output, metadata))
 }
 
 #[derive(Default)]
