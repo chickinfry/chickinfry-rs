@@ -227,6 +227,11 @@ pub trait Transport: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn invoke_pending_signup(&self, _input: &Value) -> Result<Value, ClientError> {
+        Err(ClientError::new("failed_precondition", None, false))
+    }
+
+    #[doc(hidden)]
     fn invoke_offline_disabled(
         &self,
         operation: &str,
@@ -286,6 +291,13 @@ impl Transport for HttpTransport {
 
     fn invoke_public(&self, operation: &str, input: &Value) -> Result<Value, ClientError> {
         self.invoke_operation(operation, input, true)
+    }
+
+    fn invoke_pending_signup(&self, input: &Value) -> Result<Value, ClientError> {
+        #[cfg(feature = "conformance")]
+        conformance::emit(conformance::Event::Entered);
+        self.invoke_once("auth.signup", input, None, None)
+            .map(|(response, _)| response)
     }
 
     fn invoke_offline_disabled(
@@ -865,12 +877,14 @@ impl HttpTransport {
         }
         let runtime_owned = self.session.is_none();
         let signs_in = public
-            && (matches!(operation, "auth.signin" | "auth.signup")
-                || runtime_owned
-                    && matches!(
-                        operation,
-                        "auth.verify_email" | "auth.identity" | "auth.poll_device_authorization"
-                    ));
+            && (matches!(
+                operation,
+                "auth.signin" | "auth.signup" | "auth.verify_email"
+            ) || runtime_owned
+                && matches!(
+                    operation,
+                    "auth.identity" | "auth.poll_device_authorization"
+                ));
         if signs_in && let SessionBackend::Device(device) = store {
             return self.invoke_device_login(device, operation, input, credentials);
         }
@@ -881,7 +895,8 @@ impl HttpTransport {
         }
         if signs_in
             && let SessionBackend::Custom(store) = store
-            && (operation == "auth.signin" || value.get("access_token").is_some())
+            && (matches!(operation, "auth.signin" | "auth.verify_email")
+                || value.get("access_token").is_some())
         {
             let signed_in = read_credentials(&value, "invalid operation response field").map_err(
                 |mut error| {
@@ -1341,6 +1356,11 @@ impl HttpTransport {
                 && self.session.is_some()
                 && (status == 429 || status >= 500);
             return Err(error);
+        }
+        if operation == "auth.verify_email"
+            && value.get("email_verified").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(ClientError::new("internal", Some(status), true));
         }
         Ok((value, status))
     }

@@ -152,6 +152,100 @@ fn unwrap_credentials(store: &MemoryStore) -> SessionCredentials {
 }
 
 #[test]
+fn pending_signup_does_not_install_credentials_but_verification_does() {
+    let mut pending: serde_json::Value =
+        serde_json::from_str(&refresh_body("early", "early-refresh")).unwrap();
+    pending["accepted"] = json!(true);
+    pending["attempt"] = json!("pending");
+    let mut verified: serde_json::Value =
+        serde_json::from_str(&refresh_body("verified", "verified-refresh")).unwrap();
+    verified["email_verified"] = json!(true);
+    let (origin, requests) = serve(&[
+        response("HTTP/1.1 200 OK", &pending.to_string()),
+        response(
+            "HTTP/1.1 200 OK",
+            &refresh_body("unverified", "unverified-refresh"),
+        ),
+        response("HTTP/1.1 200 OK", &verified.to_string()),
+        response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+    ]);
+    let store = Arc::new(client::MemoryStore::new(&origin, None).unwrap());
+    let client = HttpTransport::new(&origin, None)
+        .unwrap()
+        .with_session(store.clone())
+        .unwrap();
+
+    client.invoke_pending_signup(&json!({})).unwrap();
+    assert!(store.read().is_none());
+    let invalid = client
+        .invoke_public(
+            "auth.verify_email",
+            &json!({"attempt":"pending","code":"123456"}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code, "internal");
+    assert!(store.read().is_none());
+    client
+        .invoke_public(
+            "auth.verify_email",
+            &json!({"attempt":"pending","code":"123456"}),
+        )
+        .unwrap();
+    assert_eq!(store.read().unwrap().access_token, token("verified"));
+    client.invoke("catalog.find", &json!({})).unwrap();
+
+    for path in ["/auth.signup", "/auth.verify_email", "/auth.verify_email"] {
+        let request = requests.recv().unwrap();
+        assert_eq!(request.path, path);
+        assert!(request.authorization.is_none());
+    }
+    let request = requests.recv().unwrap();
+    assert_eq!(request.path, "/catalog.find");
+    assert_eq!(
+        request.authorization,
+        Some(format!("Bearer {}", token("verified")))
+    );
+}
+
+#[test]
+fn custom_transports_must_explicitly_handle_pending_signup() {
+    struct PublicWrapper(HttpTransport);
+
+    impl Transport for PublicWrapper {
+        fn invoke(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> Result<serde_json::Value, ClientError> {
+            self.0.invoke(operation, input)
+        }
+
+        fn invoke_public(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> Result<serde_json::Value, ClientError> {
+            self.0.invoke_public(operation, input)
+        }
+    }
+
+    let (origin, requests) = serve(&[]);
+    let store = Arc::new(client::MemoryStore::new(&origin, None).unwrap());
+    let client = PublicWrapper(
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_session(store.clone())
+            .unwrap(),
+    );
+    assert_eq!(
+        client.invoke_pending_signup(&json!({})).unwrap_err().code,
+        "failed_precondition"
+    );
+    assert!(store.read().is_none());
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
 fn signed_out_client_relogs_in_and_sends_only_allowed_calls() {
     let response_ok = response("HTTP/1.1 200 OK", r#"{"ok":true}"#);
     let logout_reply = response("HTTP/1.1 200 OK", r#"{"status":"ok"}"#);
