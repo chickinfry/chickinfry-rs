@@ -776,3 +776,147 @@ fn diagnostic_malformed_typed_inputs_are_invalid_args() {
         assert!(response["error"]["httpStatus"].is_null());
     }
 }
+
+#[cfg(all(feature = "conformance", feature = "sdk"))]
+#[cfg(feature = "required-auth")]
+#[test]
+fn required_signup_uses_its_own_sdk_and_preserves_errors() {
+    let access = "V".repeat(43);
+    let refresh = "W".repeat(43);
+    let issued = json!({"access_token":access,"refresh_token":refresh,
+        "expires_at":"2099-01-01T00:00:00Z","refresh_expires_at":"2099-01-08T00:00:00Z",
+        "user_id":"user","session_id":"session","email_verified":true})
+    .to_string();
+    let replies = [
+        common::response(
+            "HTTP/1.1 200 OK",
+            r#"{"accepted":true,"attempt":"first-screen"}"#,
+        ),
+        common::response(
+            "HTTP/1.1 200 OK",
+            r#"{"accepted":true,"attempt":"latest-screen"}"#,
+        ),
+        common::response(
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":"invalid_credentials"}"#,
+        ),
+        common::response("HTTP/1.1 200 OK", r#"{"accepted":true}"#),
+        common::response("HTTP/1.1 400 Bad Request", r#"{"error":"invalid_code"}"#),
+        common::response("HTTP/1.1 200 OK", &issued),
+        common::response("HTTP/1.1 200 OK", &issued),
+        common::response(
+            "HTTP/1.1 403 Forbidden",
+            r#"{"error":"email_not_verified"}"#,
+        ),
+    ];
+    let (origin, requests) = common::serve(&replies);
+    let secrets = [("access", access.as_str()), ("refresh", refresh.as_str())]
+        .into_iter()
+        .map(|(reference, value)| format!("{}\n", json!({"ref":reference,"value":value})))
+        .collect::<String>();
+    let mut driver = Driver::start(secrets.as_bytes());
+    driver.hello();
+    driver.request("c:required-create", "client.create", json!({"clientRef":"required","fixture":"requiredAuth","origin":origin,"requestTimeoutMs":1000}));
+    assert!(driver.next()["error"].is_null());
+    for (index, (operation, input, expected, expected_input)) in [
+        (
+            "auth.signup",
+            json!({"email":"person@example.test","password":"private signup password"}),
+            json!({"accepted":true,"attempt":"first-screen"}),
+            None,
+        ),
+        (
+            "auth.signup",
+            json!({"email":"existing@example.test","password":"private signup password"}),
+            json!({"accepted":true,"attempt":"latest-screen"}),
+            None,
+        ),
+        (
+            "auth.signin",
+            json!({"email":"person@example.test","password":"private signup password"}),
+            json!({"code":"invalid_credentials","httpStatus":401}),
+            None,
+        ),
+        (
+            "auth.send_verification_email",
+            json!({}),
+            json!({"accepted":true}),
+            Some(json!({"attempt":"latest-screen"})),
+        ),
+        (
+            "auth.verify_email",
+            json!({"code":"000000"}),
+            json!({"code":"invalid_code","httpStatus":400}),
+            Some(json!({"attempt":"latest-screen","code":"000000"})),
+        ),
+        (
+            "auth.verify_email",
+            json!({"code":"123456"}),
+            json!({"email_verified":true}),
+            Some(json!({"attempt":"latest-screen","code":"123456"})),
+        ),
+        (
+            "auth.signin",
+            json!({"email":"existing@example.test","password":"private signup password"}),
+            json!({"email_verified":true}),
+            None,
+        ),
+        (
+            "auth.signin",
+            json!({"email":"unverified@example.test","password":"private signup password"}),
+            json!({"code":"email_not_verified","httpStatus":403}),
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        driver.request(
+            &format!("c:required-{index}"),
+            "client.call",
+            json!({"clientRef":"required","operation":operation,"input":input}),
+        );
+        let response = driver.next();
+        if expected.get("code").is_some() {
+            assert_eq!(response["error"]["kind"], "sdk");
+            assert_eq!(response["error"]["code"], expected["code"]);
+            assert_eq!(response["error"]["httpStatus"], expected["httpStatus"]);
+        } else {
+            assert!(response["error"].is_null(), "operation {operation} failed");
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&response["result"]["output"][key], value);
+            }
+            if index == 5 || index == 6 {
+                assert_eq!(
+                    response["result"]["credentialRefs"],
+                    json!({"access_token":"access","refresh_token":"refresh"})
+                );
+            }
+        }
+        let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(request.path, format!("/{operation}"));
+        let actual: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(actual, expected_input.unwrap_or(input));
+    }
+    for (index, input) in [
+        json!({"code":"123456","attempt":"first-screen","email":"person@example.test"}),
+        json!({"code":"123456"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        driver.request(
+            &format!("c:required-invalid-{index}"),
+            "client.call",
+            json!({"clientRef":"required","operation":"auth.verify_email","input":input}),
+        );
+        let response = driver.next();
+        assert_eq!(response["error"]["kind"], "sdk");
+        assert_eq!(response["error"]["code"], "invalid_argument");
+    }
+    assert!(requests.try_recv().is_err());
+    let output = String::from_utf8(driver.observed.clone()).unwrap();
+    for secret in [access.as_str(), refresh.as_str(), "private signup password"] {
+        assert!(!output.contains(secret));
+    }
+}

@@ -43,11 +43,15 @@ The declaration supplies `tool: cargo`, a relative manifest `entry`, and empty
 `features`. The coordinator selects Rust 1.99.0, adds `--features conformance`,
 and owns the manifest, target directory, offline caches and executable location.
 The package's committed `Cargo.lock` is required by `cargo build --frozen`.
-Both generated packages use the fixed `chickinfry-client-plain` and
-`chickinfry-client-auth` dependencies, connected through coordinator-owned Cargo
-patches. Driver source contains no generated SDK path or environment-selected SDK.
+The generated packages use the fixed `chickinfry-client-plain`,
+`chickinfry-client-auth`, `chickinfry-client-empty-session`, and `chickinfry-client-required-auth` dependencies,
+connected through coordinator-owned Cargo patches. Driver source contains no generated SDK path or environment-selected SDK.
 
-The binary accepts the coordinator's `--plain-sdk PATH --auth-sdk PATH` arguments;
+The coordinator enables the Cargo feature for the generated required-verification
+SDK. The default SDK feature continues to build with plain, auth and empty-session.
+The declaration opts in with `requiredAuthSDK: true`. For the current suite, the
+binary accepts `--plain-sdk PATH --auth-sdk PATH --required-auth-sdk PATH`;
+older suites may supply only the first two paths. In each case,
 the native SDK binding is compiled in, so those paths do not select or load source.
 Standalone diagnostic launches may omit both arguments.
 
@@ -55,11 +59,19 @@ Standalone diagnostic launches may omit both arguments.
 
 Execution specifications, suites and result rows follow the coordinator's fixture
 revision; the process protocol remains version 1. The coordinator rejects version 2
-inputs and evidence. Each `client.create` must provide `fixture: "plain"` or `"auth"`;
+inputs and evidence. Each `client.create` must provide `fixture: "plain"`, `"auth"`, `"emptySession"`, or `"requiredAuth"`;
 missing, unknown or mistyped selectors return `invalid_args`. Copies retain the
-source fixture. Both bridges call the corresponding generated typed SDK.
+source fixture. Each bridge calls only the corresponding generated typed SDK. The driver selects
+the required-verification SDK from the explicit fixture signal, without using a
+case ID or inspecting credentials.
 The driver connects the fixture's probe operations and the auth fixture's
-signup, signin, refresh, session and logout operations.
+signup, signin, refresh, session and logout operations. The required-verification
+bridge connects signup, resend, verification and signin, preserving accepted
+results, verified session fields and public error codes.
+
+`tests/ui/signup_double_target.rs` is the fixed compile-fail fixture for
+simultaneous email and attempt. Generated SDK validation requires diagnostic
+E0560 for both fields; an unrelated compilation failure is not accepted.
 
 With SDKs and `conformance`, the handshake advertises `client.create`,
 `client.copy`, `client.call`, `session.store`, `barrier`, `session.trace` and

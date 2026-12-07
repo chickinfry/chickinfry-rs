@@ -1,5 +1,7 @@
 {
   "protocolVersion": 1,
+  "requiredAuthSDK": true,
+  "emptySessionSDK": true,
   "driverVersion": "0.1.0",
   "driverCommit": "DRIVER_COMMIT",
   "build": {

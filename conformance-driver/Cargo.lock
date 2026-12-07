@@ -115,6 +115,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chickinfry-client-required-auth"
+version = "0.1.0"
+dependencies = [
+ "chickinfry",
+]
+
+[[package]]
 name = "chickinfry-conformance-driver"
 version = "0.1.0"
 dependencies = [
@@ -122,6 +129,7 @@ dependencies = [
  "chickinfry-client-auth",
  "chickinfry-client-empty-session",
  "chickinfry-client-plain",
+ "chickinfry-client-required-auth",
  "serde",
  "serde_json",
  "sha2 0.10.9",

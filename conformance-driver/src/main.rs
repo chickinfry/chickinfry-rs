@@ -43,6 +43,14 @@ fn main() {
 fn valid_sdk_args(args: &[std::ffi::OsString]) -> bool {
     match args {
         [] => true,
+        [plain, plain_path, auth, auth_path, required, required_path] => {
+            plain == "--plain-sdk"
+                && auth == "--auth-sdk"
+                && required == "--required-auth-sdk"
+                && !plain_path.is_empty()
+                && !auth_path.is_empty()
+                && !required_path.is_empty()
+        }
         [plain, plain_path, auth, auth_path] => {
             plain == "--plain-sdk"
                 && auth == "--auth-sdk"
@@ -58,6 +66,29 @@ fn accepts_only_coordinator_sdk_paths_or_standalone_launch() {
     assert!(valid_sdk_args(&[]));
     for (args, expected) in [
         (vec!["--plain-sdk", "/plain", "--auth-sdk", "/auth"], true),
+        (
+            vec![
+                "--plain-sdk",
+                "/plain",
+                "--auth-sdk",
+                "/auth",
+                "--required-auth-sdk",
+                "/required",
+            ],
+            true,
+        ),
+        (
+            vec![
+                "--plain-sdk",
+                "/plain",
+                "--auth-sdk",
+                "/auth",
+                "--required-auth-sdk",
+                "",
+            ],
+            false,
+        ),
+        (vec!["--required-auth-sdk", "/required"], false),
         (vec!["--plain-sdk", "/plain"], false),
         (vec!["--plain-sdk", "", "--auth-sdk", "/auth"], false),
         (vec!["--fixture", "plain"], false),

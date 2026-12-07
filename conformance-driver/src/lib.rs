@@ -1,4 +1,6 @@
 pub mod protocol;
+#[cfg(feature = "required-auth")]
+mod required_auth;
 mod session;
 #[cfg(feature = "conformance")]
 mod transport;
@@ -28,12 +30,16 @@ use chickinfry_client_auth as auth_sdk;
 use chickinfry_client_empty_session as empty_session_sdk;
 #[cfg(feature = "sdk")]
 use chickinfry_client_plain as plain_sdk;
+#[cfg(feature = "required-auth")]
+use chickinfry_client_required_auth as required_auth_sdk;
 
 #[derive(Clone, Copy)]
 enum Fixture {
     Plain,
     Auth,
     EmptySession,
+    #[cfg(feature = "required-auth")]
+    RequiredAuth,
 }
 
 impl Fixture {
@@ -42,6 +48,8 @@ impl Fixture {
             "plain" => Ok(Self::Plain),
             "auth" => Ok(Self::Auth),
             "emptySession" => Ok(Self::EmptySession),
+            #[cfg(feature = "required-auth")]
+            "requiredAuth" => Ok(Self::RequiredAuth),
             _ => Err(Error::driver("invalid_args")),
         }
     }
@@ -52,6 +60,8 @@ enum Bridge {
     Plain(plain_sdk::Client),
     Auth(auth_sdk::Client),
     EmptySession(empty_session_sdk::Client),
+    #[cfg(feature = "required-auth")]
+    RequiredAuth(required_auth_sdk::Client),
 }
 
 struct Handle {
@@ -73,6 +83,10 @@ impl Handle {
                 Fixture::Auth => Bridge::Auth(auth_sdk::create_client(transport.clone())),
                 Fixture::EmptySession => {
                     Bridge::EmptySession(empty_session_sdk::create_client(transport.clone()))
+                }
+                #[cfg(feature = "required-auth")]
+                Fixture::RequiredAuth => {
+                    Bridge::RequiredAuth(required_auth_sdk::create_client(transport.clone()))
                 }
             },
             fixture,
@@ -428,6 +442,12 @@ impl<W: Write + Send + 'static> State<W> {
             (Fixture::Auth, "auth.refresh") => &["refresh_token"],
             (Fixture::Auth, "auth.signin" | "auth.signup")
             | (Fixture::EmptySession, "auth.signin") => &["email", "password"],
+            #[cfg(feature = "required-auth")]
+            (Fixture::RequiredAuth, "auth.signin" | "auth.signup") => &["email", "password"],
+            #[cfg(feature = "required-auth")]
+            (Fixture::RequiredAuth, "auth.send_verification_email") => &["attempt", "email"],
+            #[cfg(feature = "required-auth")]
+            (Fixture::RequiredAuth, "auth.verify_email") => &["code", "attempt", "email"],
             _ => return Err(Error::driver("unimplemented")),
         };
         let mut input = request
@@ -454,7 +474,15 @@ impl<W: Write + Send + 'static> State<W> {
             }
         }
         protocol::fields(&input, fields, false).map_err(|_| Error::driver("invalid_args"))?;
+        let optional_target = matches!(
+            operation,
+            "auth.send_verification_email" | "auth.verify_email"
+        );
         for field in fields {
+            if optional_target && ["attempt", "email"].contains(field) && input.get(field).is_none()
+            {
+                continue;
+            }
             protocol::string(&input, field)?;
         }
         if let Some(refs) = request.args.get("outputRefs") {
@@ -474,6 +502,7 @@ impl<W: Write + Send + 'static> State<W> {
                     "refresh_expires_at",
                     "user_id",
                     "session_id",
+                    "attempt",
                 ]
                 .contains(&field.as_str())
                     || !name.as_str().is_some_and(protocol::name)
@@ -833,6 +862,8 @@ fn typed_call(
                 }
             }
             Bridge::Plain(client) => probe!(plain_sdk, client),
+            #[cfg(feature = "required-auth")]
+            Bridge::RequiredAuth(client) => return required_auth::call(client, operation, input),
             Bridge::Auth(client) => {
                 probe!(auth_sdk, client);
                 match operation {
