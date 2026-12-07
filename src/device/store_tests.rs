@@ -53,6 +53,40 @@ fn key(owner: &str, kind: &str) -> Key {
 }
 
 #[test]
+fn a_reopened_store_waits_for_an_uncommitted_signup() {
+    let fixture = Fixture::new();
+    let device = fixture.open();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let first = device.begin_signup(now).unwrap();
+    device
+        .save_signup_attempt(first, "first", "one@example.test")
+        .unwrap();
+    let second = device.begin_signup(now).unwrap();
+    let reopened = fixture.open();
+    assert_eq!(reopened.signup_attempt().unwrap(), None);
+    device.cancel_signup(&second).unwrap();
+    assert_eq!(reopened.signup_attempt().unwrap().as_deref(), Some("first"));
+}
+
+#[test]
+fn rejected_login_clears_only_its_own_marker_after_signup_starts() {
+    let fixture = Fixture::new();
+    let device = fixture.open();
+    let mut state = device.read().unwrap();
+    let request = state.generation + 1;
+    state.login_pending = true;
+    state.login_attempt = Some(request);
+    assert!(device.replace(state.generation, state).unwrap());
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let signup = device.begin_signup(now).unwrap();
+    assert!(!device.cancel_login(request + 1).unwrap());
+    assert!(device.cancel_login(request).unwrap());
+    let current = device.read().unwrap();
+    assert!(!current.login_pending);
+    assert!(current.signup_pending.contains_key(&signup.marker));
+}
+
+#[test]
 fn tombstone_rejects_late_recreation_after_restart() {
     let f = Fixture::new();
     let d = f.open();

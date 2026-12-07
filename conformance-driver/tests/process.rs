@@ -839,19 +839,19 @@ fn required_signup_uses_its_own_sdk_and_preserves_errors() {
         ),
         (
             "auth.send_verification_email",
-            json!({}),
+            json!({"attempt":"latest-screen"}),
             json!({"accepted":true}),
             Some(json!({"attempt":"latest-screen"})),
         ),
         (
             "auth.verify_email",
-            json!({"code":"000000"}),
+            json!({"attempt":"latest-screen","code":"000000"}),
             json!({"code":"invalid_code","httpStatus":400}),
             Some(json!({"attempt":"latest-screen","code":"000000"})),
         ),
         (
             "auth.verify_email",
-            json!({"code":"123456"}),
+            json!({"attempt":"latest-screen","code":"123456"}),
             json!({"email_verified":true}),
             Some(json!({"attempt":"latest-screen","code":"123456"})),
         ),
@@ -871,6 +871,16 @@ fn required_signup_uses_its_own_sdk_and_preserves_errors() {
     .into_iter()
     .enumerate()
     {
+        if operation == "auth.send_verification_email" {
+            driver.request(
+                "c:ambiguous-resend",
+                "client.call",
+                json!({"clientRef":"required","operation":operation,"input":{}}),
+            );
+            let rejected = driver.next();
+            assert_eq!(rejected["error"]["code"], "invalid_argument");
+            assert!(requests.try_recv().is_err());
+        }
         driver.request(
             &format!("c:required-{index}"),
             "client.call",
@@ -898,22 +908,16 @@ fn required_signup_uses_its_own_sdk_and_preserves_errors() {
         let actual: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(actual, expected_input.unwrap_or(input));
     }
-    for (index, input) in [
-        json!({"code":"123456","attempt":"first-screen","email":"person@example.test"}),
-        json!({"code":"123456"}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        driver.request(
-            &format!("c:required-invalid-{index}"),
-            "client.call",
-            json!({"clientRef":"required","operation":"auth.verify_email","input":input}),
-        );
-        let response = driver.next();
-        assert_eq!(response["error"]["kind"], "sdk");
-        assert_eq!(response["error"]["code"], "invalid_argument");
-    }
+    driver.request(
+        "c:required-invalid-targets",
+        "client.call",
+        json!({"clientRef":"required","operation":"auth.verify_email","input":{
+            "code":"123456","attempt":"first-screen","email":"person@example.test"
+        }}),
+    );
+    let response = driver.next();
+    assert_eq!(response["error"]["kind"], "sdk");
+    assert_eq!(response["error"]["code"], "invalid_argument");
     assert!(requests.try_recv().is_err());
     let output = String::from_utf8(driver.observed.clone()).unwrap();
     for secret in [access.as_str(), refresh.as_str(), "private signup password"] {

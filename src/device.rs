@@ -101,12 +101,21 @@ pub(super) fn session_key() -> Key {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SignupAttempt {
+    started: i64,
+    email: String,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub generation: u64,
+    pub(super) signup_epoch: u64,
+    pub(super) signup_pending: BTreeMap<u64, i64>,
     pub records: BTreeMap<Key, Vec<u8>>,
     pub refreshing: BTreeSet<Key>,
     pub(super) login_pending: bool,
+    pub(super) login_attempt: Option<u64>,
     pub(super) reads: BTreeMap<String, ReadEntry>,
     pub(super) observed_at: i64,
 }
@@ -124,10 +133,16 @@ struct Envelope {
     version: u32,
     scope: Scope,
     generation: u64,
+    #[serde(default)]
+    signup_epoch: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    signup_pending: BTreeMap<u64, i64>,
     records: Vec<(Key, String)>,
     refreshing: BTreeSet<Key>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     login_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_attempt: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     reads: BTreeMap<String, ReadEntry>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -146,7 +161,7 @@ impl Snapshot {
         self.stored_credentials()
     }
 
-    fn stored_credentials(&self) -> Result<SessionCredentials, ClientError> {
+    pub(super) fn stored_credentials(&self) -> Result<SessionCredentials, ClientError> {
         match self.records.get(&session_key()) {
             None => Ok(SessionCredentials::empty()),
             Some(record) => {
@@ -177,6 +192,9 @@ impl Snapshot {
             .refreshing
             .iter()
             .any(|key| key.kind != "session" || !self.records.contains_key(key))
+            || self
+                .login_attempt
+                .is_some_and(|attempt| !self.login_pending || attempt > self.generation)
         {
             return Err(error("corrupt"));
         }
@@ -184,6 +202,8 @@ impl Snapshot {
             version: VERSION,
             scope: scope.clone(),
             generation: self.generation,
+            signup_epoch: self.signup_epoch,
+            signup_pending: self.signup_pending.clone(),
             records: self
                 .records
                 .iter()
@@ -196,6 +216,7 @@ impl Snapshot {
                 .collect(),
             refreshing: self.refreshing.clone(),
             login_pending: self.login_pending,
+            login_attempt: self.login_attempt,
             reads: BTreeMap::new(),
             observed_at: self.observed_at,
         };
@@ -249,9 +270,12 @@ impl Snapshot {
         }
         let snapshot = Self {
             generation,
+            signup_epoch: envelope.signup_epoch,
+            signup_pending: envelope.signup_pending,
             records,
             refreshing: envelope.refreshing,
             login_pending: envelope.login_pending,
+            login_attempt: envelope.login_attempt,
             reads: envelope.reads,
             observed_at: envelope.observed_at,
         };
@@ -283,6 +307,19 @@ impl Drop for Lock {
     }
 }
 
+pub(super) struct SignupTicket {
+    epoch: u64,
+    marker: u64,
+    started: i64,
+}
+
+#[derive(Default)]
+struct SignupMemory {
+    epoch: u64,
+    attempts: BTreeMap<Key, Vec<u8>>,
+    completed: BTreeMap<u64, String>,
+}
+
 pub(crate) struct Device {
     root: PathBuf,
     identity: Option<files::DirectoryIdentity>,
@@ -290,6 +327,7 @@ pub(crate) struct Device {
     name: String,
     pub(super) refreshes: super::RefreshFlights,
     memory: Mutex<Option<(u64, Arc<MemoryStore>)>>,
+    signup_memory: Mutex<SignupMemory>,
 }
 
 impl Device {
@@ -324,6 +362,7 @@ impl Device {
             name,
             refreshes: super::RefreshFlights::default(),
             memory: Mutex::new(None),
+            signup_memory: Mutex::default(),
         })
     }
 
@@ -398,6 +437,212 @@ impl Device {
         self.load()
     }
 
+    #[cfg(feature = "conformance")]
+    pub(super) fn signup_fixture(&self, age: bool) -> Result<usize, ClientError> {
+        let _lock = self.lock_for_access()?;
+        let mut state = self.load()?;
+        let count = state
+            .records
+            .keys()
+            .filter(|key| key.kind == "attempt")
+            .count();
+        if age {
+            if count != 1 {
+                return Err(ClientError::new("invalid_argument", None, false));
+            }
+            for (key, data) in &mut state.records {
+                if key.kind != "attempt" {
+                    continue;
+                }
+                let mut attempt: SignupAttempt =
+                    serde_json::from_slice(data).map_err(|_| error("corrupt"))?;
+                attempt.started = attempt.started.saturating_sub(86_400);
+                *data = serde_json::to_vec(&attempt).map_err(|_| error("corrupt"))?;
+            }
+            self.write_snapshot(state.generation, state)?;
+        }
+        Ok(count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn signup_attempt(&self) -> Result<Option<String>, ClientError> {
+        self.signup_selection().map(|(attempt, _)| attempt)
+    }
+
+    pub(super) fn signup_selection(&self) -> Result<(Option<String>, u64), ClientError> {
+        let _lock = self.lock_for_access()?;
+        let mut state = self.load()?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let count = state.records.len();
+        let pending_count = state.signup_pending.len();
+        state
+            .signup_pending
+            .retain(|_, started| now < started.saturating_add(86_400));
+        let valid = |data: &[u8]| {
+            serde_json::from_slice::<SignupAttempt>(data)
+                .is_ok_and(|attempt| now < attempt.started.saturating_add(86_400))
+        };
+        state
+            .records
+            .retain(|key, data| key.kind != "attempt" || valid(data));
+        let mut candidates: BTreeMap<_, _> = state
+            .records
+            .iter()
+            .filter(|(key, _)| key.kind == "attempt")
+            .map(|(key, data)| (key.owner.clone(), data.clone()))
+            .collect();
+        let mut memory = self
+            .signup_memory
+            .lock()
+            .map_err(|_| error("unavailable"))?;
+        if memory.epoch != state.signup_epoch {
+            *memory = SignupMemory {
+                epoch: state.signup_epoch,
+                ..SignupMemory::default()
+            };
+        }
+        memory
+            .completed
+            .retain(|marker, _| state.signup_pending.contains_key(marker));
+        memory.attempts.retain(|_, data| valid(data));
+        candidates.extend(
+            memory
+                .attempts
+                .iter()
+                .map(|(key, data)| (key.owner.clone(), data.clone())),
+        );
+        let uncertain = state.login_pending
+            || state
+                .signup_pending
+                .keys()
+                .any(|marker| !memory.completed.contains_key(marker));
+        let mut generation = state.generation;
+        if count != state.records.len() || pending_count != state.signup_pending.len() {
+            self.write_snapshot(state.generation, state)?;
+            generation += 1;
+        }
+        if uncertain || candidates.len() != 1 {
+            return Ok((None, generation));
+        }
+        let attempt = candidates.into_iter().find_map(|(id, data)| {
+            serde_json::from_slice::<SignupAttempt>(&data)
+                .ok()
+                .filter(|attempt| now >= attempt.started)
+                .map(|_| id)
+        });
+        Ok((attempt, generation))
+    }
+
+    pub(super) fn begin_signup(&self, started: i64) -> Result<SignupTicket, ClientError> {
+        let _lock = self.lock_for_access()?;
+        let mut state = self.load()?;
+        state
+            .signup_pending
+            .retain(|_, time| started < time.saturating_add(86_400));
+        let marker = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| error("full"))?;
+        let ticket = SignupTicket {
+            epoch: state.signup_epoch,
+            marker,
+            started,
+        };
+        state.signup_pending.insert(marker, started);
+        self.write_snapshot(state.generation, state)?;
+        Ok(ticket)
+    }
+
+    pub(super) fn cancel_signup(&self, ticket: &SignupTicket) -> Result<(), ClientError> {
+        let _lock = self.lock_for_access()?;
+        let mut state = self.load()?;
+        if state.signup_epoch == ticket.epoch
+            && state.signup_pending.remove(&ticket.marker).is_some()
+        {
+            self.write_snapshot(state.generation, state)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_login(&self, request: u64) -> Result<bool, ClientError> {
+        let _lock = self.lock_for_access()?;
+        let mut state = self.load()?;
+        if state.login_attempt != Some(request) {
+            return Ok(false);
+        }
+        state.login_pending = false;
+        state.login_attempt = None;
+        self.write_snapshot(state.generation, state)?;
+        Ok(true)
+    }
+
+    pub(super) fn save_signup_attempt(
+        &self,
+        ticket: SignupTicket,
+        id: &str,
+        email: &str,
+    ) -> Result<(), ClientError> {
+        let started = ticket.started;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if now < started || now - started >= 86_400 {
+            return self.cancel_signup(&ticket);
+        }
+        if id.is_empty() || id.len() > 64 || !id.is_ascii() {
+            return Err(error("corrupt"));
+        }
+        let record = serde_json::to_vec(&SignupAttempt {
+            started,
+            email: email.into(),
+        })
+        .map_err(|_| error("corrupt"))?;
+        let key = Key {
+            owner: id.into(),
+            kind: "attempt".into(),
+        };
+        let persist = || {
+            let _lock = self.lock_for_access()?;
+            let mut state = self.load()?;
+            if state.signup_epoch != ticket.epoch
+                || state.signup_pending.remove(&ticket.marker).is_none()
+            {
+                return Ok(());
+            }
+            state.records.retain(|key, data| {
+                key.kind != "attempt"
+                    || serde_json::from_slice::<SignupAttempt>(data)
+                        .is_ok_and(|attempt| now < attempt.started.saturating_add(86_400))
+            });
+            state.records.insert(key.clone(), record.clone());
+            self.write_snapshot(state.generation, state)
+        };
+        match persist() {
+            Err(failure)
+                if matches!(
+                    failure.message.as_str(),
+                    "device_storage_unavailable" | "device_storage_full"
+                ) =>
+            {
+                let mut memory = self
+                    .signup_memory
+                    .lock()
+                    .map_err(|_| error("unavailable"))?;
+                if memory.epoch > ticket.epoch {
+                    return Ok(());
+                }
+                if memory.epoch != ticket.epoch {
+                    *memory = SignupMemory {
+                        epoch: ticket.epoch,
+                        ..SignupMemory::default()
+                    };
+                }
+                memory.completed.insert(ticket.marker, key.owner.clone());
+                memory.attempts.insert(key, record);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn memory_session(&self) -> Result<Option<Arc<MemoryStore>>, ClientError> {
         let mut memory = self.memory.lock().map_err(|_| error("unavailable"))?;
         if let Some((generation, session)) = memory.as_ref()
@@ -408,6 +653,72 @@ impl Device {
         }
         *memory = None;
         Ok(None)
+    }
+
+    pub(super) fn carry_signup_attempts(
+        &self,
+        prior: &Snapshot,
+        next: &mut Snapshot,
+        attempt: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<Option<String>, ClientError> {
+        let memory = self
+            .signup_memory
+            .lock()
+            .map_err(|_| error("unavailable"))?;
+        let current_memory = (memory.epoch == prior.signup_epoch).then_some(&*memory);
+        let email = email.map(|email| email.trim().to_lowercase()).or_else(|| {
+            let key = Key {
+                owner: attempt?.into(),
+                kind: "attempt".into(),
+            };
+            let data = prior
+                .records
+                .get(&key)
+                .or_else(|| current_memory?.attempts.get(&key))?;
+            serde_json::from_slice::<SignupAttempt>(data)
+                .ok()
+                .map(|attempt| attempt.email)
+        });
+        next.records
+            .extend(prior.records.iter().filter_map(|(key, data)| {
+                if key.kind != "attempt" || Some(key.owner.as_str()) == attempt {
+                    return None;
+                }
+                let pending = serde_json::from_slice::<SignupAttempt>(data).ok()?;
+                if Some(pending.email.as_str()) == email.as_deref() {
+                    return None;
+                }
+                Some((key.clone(), data.clone()))
+            }));
+        if let Some(memory) = current_memory
+            && let Some(email) = email.as_deref()
+        {
+            next.signup_pending.retain(|marker, _| {
+                let Some(id) = memory.completed.get(marker) else {
+                    return true;
+                };
+                !memory.attempts.iter().any(|(key, data)| {
+                    key.owner == *id
+                        && serde_json::from_slice::<SignupAttempt>(data)
+                            .is_ok_and(|item| item.email == email)
+                })
+            });
+        }
+        Ok(email)
+    }
+
+    pub(super) fn consume_memory_signup(&self, epoch: u64, email: &str) -> Result<(), ClientError> {
+        let mut memory = self
+            .signup_memory
+            .lock()
+            .map_err(|_| error("unavailable"))?;
+        if memory.epoch == epoch {
+            memory.attempts.retain(|_, data| {
+                !serde_json::from_slice::<SignupAttempt>(data).is_ok_and(|item| item.email == email)
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn save_login(
@@ -497,7 +808,13 @@ impl Device {
                 files::sync_directory(&self.root)
             });
         }
-        self.write_snapshot(generation, Snapshot::default())?;
+        self.write_snapshot(
+            generation,
+            Snapshot {
+                signup_epoch: generation.checked_add(1).ok_or_else(|| error("full"))?,
+                ..Snapshot::default()
+            },
+        )?;
         if files::open(&marker, false)?.is_some() {
             std::fs::remove_file(&marker).map_err(files::io_error)?;
             files::sync_directory(&self.root)?;
@@ -551,7 +868,16 @@ impl Device {
         let _lock = self.lock_for_access()?;
         let state = self.load()?;
         if state.stored_credentials()? == *expected {
-            self.write_snapshot(state.generation, Snapshot::default())?;
+            self.write_snapshot(
+                state.generation,
+                Snapshot {
+                    signup_epoch: state
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| error("full"))?,
+                    ..Snapshot::default()
+                },
+            )?;
         }
         Ok(())
     }
@@ -594,7 +920,13 @@ impl Device {
 
     pub(crate) fn clear(&self, expected: u64) -> Result<bool, ClientError> {
         // Keep the generation tombstone so late responses cannot recreate credentials.
-        self.replace(expected, Snapshot::default())
+        self.replace(
+            expected,
+            Snapshot {
+                signup_epoch: expected.checked_add(1).ok_or_else(|| error("full"))?,
+                ..Snapshot::default()
+            },
+        )
     }
 
     pub(crate) fn claim_refresh(

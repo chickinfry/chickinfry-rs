@@ -67,10 +67,12 @@ Empty paths are rejected.
 Omitting the setting selects the platform state location. Explicit bearer
 credentials and custom `with_session` stores bypass device persistence.
 
-The adapter is internal. Generated app/project ownership bindings and the
-signup-attempt lifecycle are not connected yet; this release does not restore
-a generated client's authentication automatically. Request-level credentials
-are never copied into the device files.
+The adapter is internal. A transport with an explicit app scope keeps pending
+signup attempts for 24 hours, so a restarted app can resend or verify without a
+target while exactly one attempt is pending. A signup interrupted before its
+result was recorded pauses that selection; pass the attempt or email instead.
+Unscoped transports stay online only. Request-level credentials are never copied
+into the device files.
 
 ## Server authentication
 

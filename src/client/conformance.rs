@@ -352,3 +352,14 @@ fn delayed_successful_refresh_preserves_concurrent_login_or_deletion() {
         );
     }
 }
+
+/// Reads or ages only the pending-attempt records of the isolated SDK fixture.
+pub fn signup_fixture(
+    transport: &super::HttpTransport,
+    age: bool,
+) -> Result<usize, super::ClientError> {
+    match transport.session_store()? {
+        Some(super::SessionBackend::Device(device)) => device.signup_fixture(age),
+        _ => Err(super::ClientError::new("invalid_argument", None, false)),
+    }
+}

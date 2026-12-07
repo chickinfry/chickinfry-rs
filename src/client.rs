@@ -227,6 +227,11 @@ pub trait Transport: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn manages_signup_attempts(&self) -> Result<bool, ClientError> {
+        Ok(false)
+    }
+
+    #[doc(hidden)]
     fn invoke_pending_signup(&self, _input: &Value) -> Result<Value, ClientError> {
         Err(ClientError::new("failed_precondition", None, false))
     }
@@ -293,11 +298,44 @@ impl Transport for HttpTransport {
         self.invoke_operation(operation, input, true)
     }
 
+    fn manages_signup_attempts(&self) -> Result<bool, ClientError> {
+        Ok(matches!(
+            self.session_store()?,
+            Some(SessionBackend::Device(_))
+        ))
+    }
+
     fn invoke_pending_signup(&self, input: &Value) -> Result<Value, ClientError> {
         #[cfg(feature = "conformance")]
         conformance::emit(conformance::Event::Entered);
-        self.invoke_once("auth.signup", input, None, None)
-            .map(|(response, _)| response)
+        let started = time::OffsetDateTime::now_utc().unix_timestamp();
+        let device = match self.session_store()? {
+            Some(SessionBackend::Device(device)) => Some((device.begin_signup(started)?, device)),
+            _ => None,
+        };
+        let (response, _) = match self.invoke_once("auth.signup", input, None, None) {
+            Ok(result) => result,
+            Err(mut error) => {
+                if !error.outcome_unknown
+                    && error
+                        .status
+                        .is_none_or(|status| (400..500).contains(&status))
+                    && let Some((ticket, device)) = device
+                    && let Err(cleanup) = device.cancel_signup(&ticket)
+                {
+                    error.cause = Some(Arc::new(cleanup));
+                }
+                return Err(error);
+            }
+        };
+        if let Some((ticket, device)) = device
+            && response["accepted"].as_bool() == Some(true)
+            && let Some(id) = response["attempt"].as_str()
+            && let Some(email) = input["email"].as_str()
+        {
+            device.save_signup_attempt(ticket, id, &email.trim().to_lowercase())?;
+        }
+        Ok(response)
     }
 
     fn invoke_offline_disabled(
@@ -911,8 +949,34 @@ impl HttpTransport {
                     operation,
                     "auth.identity" | "auth.poll_device_authorization"
                 ));
+        let mut resolved_input = None;
+        let mut signup_generation = None;
+        if public
+            && matches!(
+                operation,
+                "auth.verify_email" | "auth.send_verification_email"
+            )
+            && input.get("attempt").is_none()
+            && input.get("email").is_none()
+            && let SessionBackend::Device(device) = store
+        {
+            let (attempt, generation) = device.signup_selection()?;
+            let mut resolved = input.clone();
+            resolved["attempt"] = attempt
+                .ok_or_else(|| ClientError::new("invalid_argument", None, false))?
+                .into();
+            resolved_input = Some(resolved);
+            signup_generation = Some(generation);
+        }
+        let input = resolved_input.as_ref().unwrap_or(input);
         if signs_in && let SessionBackend::Device(device) = store {
-            return self.invoke_device_login(device, operation, input, credentials);
+            return self.invoke_device_login(
+                device,
+                operation,
+                input,
+                credentials,
+                signup_generation,
+            );
         }
         let (value, status) =
             self.invoke_with_refresh(operation, input, store, &mut credentials)?;
@@ -1005,19 +1069,26 @@ impl HttpTransport {
         operation: &str,
         input: &Value,
         credentials: SessionCredentials,
+        signup_generation: Option<u64>,
     ) -> Result<Value, ClientError> {
         let previous = device.read()?;
+        if signup_generation.is_some_and(|generation| generation != previous.generation) {
+            return Err(ClientError::new("invalid_argument", None, false));
+        }
         if previous.credentials()? != credentials {
             return Err(invalid_token_error());
         }
         let mut generation = previous.generation;
+        let mut request = None;
         let replacing = !credentials.is_empty();
         let is_verification = operation == "auth.verify_email";
-        let can_restore = !is_verification && replacing && previous.refreshing.is_empty();
-        if !is_verification && (replacing || previous.login_pending) {
+        let can_restore = !previous.login_pending && previous.refreshing.is_empty();
+        if is_verification || replacing || previous.login_pending {
             // Keep old credentials available only for logout and supersede an older login.
             let mut pending = previous.clone();
             pending.login_pending = true;
+            pending.login_attempt = generation.checked_add(1);
+            request = pending.login_attempt;
             if !device.replace(generation, pending)? {
                 return Err(invalid_token_error());
             }
@@ -1031,19 +1102,26 @@ impl HttpTransport {
         );
         let (value, status) = match result {
             Ok((value, _)) if operation != "auth.signin" && value.get("access_token").is_none() => {
-                if can_restore && !device.replace(generation, previous)? {
+                if can_restore
+                    && let Some(request) = request
+                    && !device.cancel_login(request)?
+                {
                     return Err(invalid_token_error());
                 }
                 return Ok(value);
             }
             Ok(response) => response,
             Err(mut error) => {
+                // Verification only fences a concurrent logout while it is in flight;
+                // a failed one installed nothing, so it must not block the stored session.
                 if can_restore
-                    && !error.outcome_unknown
-                    && error
-                        .status
-                        .is_none_or(|status| (400..500).contains(&status))
-                    && let Err(storage_error) = device.replace(generation, previous)
+                    && (is_verification
+                        || !error.outcome_unknown
+                            && error
+                                .status
+                                .is_none_or(|status| (400..500).contains(&status)))
+                    && let Some(request) = request
+                    && let Err(storage_error) = device.cancel_login(request)
                 {
                     error.cause = Some(Arc::new(storage_error));
                 }
@@ -1053,14 +1131,52 @@ impl HttpTransport {
         let signed_in =
             read_credentials(&value, "invalid operation response field").map_err(|mut error| {
                 error.status = Some(status);
+                if can_restore
+                    && is_verification
+                    && let Some(request) = request
+                    && let Err(cleanup) = device.cancel_login(request)
+                {
+                    error.cause = Some(Arc::new(cleanup));
+                }
                 error
             })?;
-        let mut next = device::Snapshot::default();
+        let mut next = device::Snapshot {
+            signup_epoch: generation
+                .checked_add(1)
+                .ok_or_else(|| device::error("full"))?,
+            ..device::Snapshot::default()
+        };
+        let latest = if let Some(request) = request {
+            let current = device.read()?;
+            if current.login_attempt != Some(request) {
+                return Err(invalid_token_error());
+            }
+            generation = current.generation;
+            current
+        } else {
+            previous
+        };
+        let stored = latest.stored_credentials()?;
+        let consumed = if stored.is_empty() || stored.user_id == signed_in.user_id {
+            next.signup_epoch = latest.signup_epoch;
+            next.signup_pending = latest.signup_pending.clone();
+            device.carry_signup_attempts(
+                &latest,
+                &mut next,
+                input["attempt"].as_str(),
+                input["email"].as_str(),
+            )?
+        } else {
+            None
+        };
         next.records.insert(
             device::session_key(),
             serde_json::to_vec(&signed_in).map_err(|_| device::error("corrupt"))?,
         );
         device.save_login(generation, next, signed_in)?;
+        if let Some(email) = consumed {
+            device.consume_memory_signup(latest.signup_epoch, &email)?;
+        }
         Ok(value)
     }
 

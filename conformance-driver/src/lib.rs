@@ -259,6 +259,24 @@ impl<W: Write + Send + 'static> State<W> {
                 if args.get("storeRef").is_some() && args.get("bearerRef").is_some() {
                     return Err(Error::driver("invalid_args"));
                 }
+                if args.get("deviceDir").is_some() {
+                    let path = std::path::PathBuf::from(protocol::string(args, "deviceDir")?);
+                    let cwd =
+                        std::env::current_dir().map_err(|_| Error::driver("driver_failed"))?;
+                    if path != cwd.join("signup-device")
+                        || protocol::string(args, "caseId")? != "C-11"
+                        || protocol::string(args, "fixture")? != "requiredAuth"
+                        || args.get("storeRef").is_some()
+                        || args.get("bearerRef").is_some()
+                    {
+                        return Err(Error::driver("invalid_args"));
+                    }
+                    transport = transport
+                        .with_persist(chickinfry::client::Persist::Dir(path))
+                        .map_err(sdk_error)?
+                        .with_device_scope("conformance", "conformance", "default")
+                        .map_err(sdk_error)?;
+                }
                 let store = if args.get("storeRef").is_some() {
                     let store = self.store(args)?;
                     transport = transport.with_session(store.clone()).map_err(sdk_error)?;
@@ -324,6 +342,19 @@ impl<W: Write + Send + 'static> State<W> {
                 protocol::reference(args, "refreshRef")?,
                 None,
             ),
+            #[cfg(feature = "conformance")]
+            "signup.store.read" | "signup.store.expire" => {
+                if protocol::string(args, "caseId")? != "C-11" {
+                    return Err(Error::driver("invalid_args"));
+                }
+                let client = self.client(protocol::reference(args, "clientRef")?)?;
+                let attempts = chickinfry::client::conformance::signup_fixture(
+                    &client.transport,
+                    request.command == "signup.store.expire",
+                )
+                .map_err(sdk_error)?;
+                Ok(json!({"attempts": attempts}))
+            }
             "session.store.read" => {
                 let trace = args
                     .get("includeTrace")
@@ -444,6 +475,8 @@ impl<W: Write + Send + 'static> State<W> {
             | (Fixture::EmptySession, "auth.signin") => &["email", "password"],
             #[cfg(feature = "required-auth")]
             (Fixture::RequiredAuth, "auth.signin" | "auth.signup") => &["email", "password"],
+            #[cfg(feature = "required-auth")]
+            (Fixture::RequiredAuth, "auth.logout") => &[],
             #[cfg(feature = "required-auth")]
             (Fixture::RequiredAuth, "auth.send_verification_email") => &["attempt", "email"],
             #[cfg(feature = "required-auth")]
@@ -924,6 +957,7 @@ fn validate(request: &Request) -> Result<()> {
             "requestTimeoutMs",
             "fixture",
             "transport",
+            "deviceDir",
         ],
         #[cfg(feature = "realtime")]
         "realtime.start" => &["clientRef", "channel", "onGap", "eventHandler", "transport"],
@@ -943,6 +977,7 @@ fn validate(request: &Request) -> Result<()> {
         "session.store.create" => &["storeRef", "accessRef", "refreshRef", "origin", "recordRef"],
         "session.store.write" => &["storeRef", "accessRef", "refreshRef", "recordRef"],
         "session.store.read" => &["storeRef", "includeTrace"],
+        "signup.store.read" | "signup.store.expire" => &["clientRef"],
         "barrier.arm" => &["barrierRef", "point", "participants"],
         _ => return Err(Error::driver("unimplemented")),
     };
@@ -980,7 +1015,14 @@ fn handshake(args: &Value) -> Result<Value> {
         .get("requiredCapabilities")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::driver("invalid_args"))?;
-    let capabilities = capabilities();
+    let mut capabilities = capabilities();
+    if cfg!(all(feature = "conformance", feature = "required-auth"))
+        && required
+            .iter()
+            .any(|value| value.as_str() == Some("signup.device"))
+    {
+        capabilities.push("signup.device");
+    }
     for value in required {
         let name = value
             .as_str()

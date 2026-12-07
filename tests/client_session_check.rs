@@ -268,37 +268,113 @@ fn protected_logout_invalidates_an_in_flight_verification_on_an_empty_store() {
 }
 
 #[test]
-fn malformed_verification_preserves_the_existing_device_session() {
+fn failed_verification_preserves_the_existing_device_session() {
+    check_failed_verification(
+        "malformed",
+        response(
+            "HTTP/1.1 200 OK",
+            &refresh_body("unverified", "unverified-refresh"),
+        ),
+        "internal",
+    );
+    check_failed_verification(
+        "unavailable",
+        response(
+            "HTTP/1.1 503 Service Unavailable",
+            r#"{"error":"unavailable"}"#,
+        ),
+        "unavailable",
+    );
+}
+
+#[test]
+fn failed_first_verification_keeps_the_stored_attempt_restorable() {
+    let (origin, requests) = serve(&[
+        response(
+            "HTTP/1.1 200 OK",
+            r#"{"accepted":true,"attempt":"pending"}"#,
+        ),
+        response(
+            "HTTP/1.1 503 Service Unavailable",
+            r#"{"error":"unavailable"}"#,
+        ),
+        response("HTTP/1.1 200 OK", r#"{"accepted":true}"#),
+    ]);
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("chickinfry-verification-first-{}", token("first")));
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
+    client
+        .invoke_pending_signup(&json!({"email":"a@example.com"}))
+        .unwrap();
+    assert_eq!(
+        client
+            .invoke_public("auth.verify_email", &json!({"code":"123456"}))
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
+    open()
+        .invoke_public("auth.send_verification_email", &json!({}))
+        .unwrap();
+
+    for path in [
+        "/auth.signup",
+        "/auth.verify_email",
+        "/auth.send_verification_email",
+    ] {
+        let request = requests.recv().unwrap();
+        assert_eq!(request.path, path);
+        if path != "/auth.signup" {
+            assert!(request.body.contains(r#""attempt":"pending""#));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_failed_verification(name: &str, failure: String, code: &str) {
     let (origin, requests) = serve(&[
         response(
             "HTTP/1.1 200 OK",
             &refresh_body("existing", "existing-refresh"),
         ),
-        response(
-            "HTTP/1.1 200 OK",
-            &refresh_body("unverified", "unverified-refresh"),
-        ),
+        failure,
         response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
     ]);
     let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "chickinfry-verification-existing-{}",
+        "chickinfry-verification-{name}-{}",
         token("existing")
     ));
-    let client = HttpTransport::new(&origin, None)
-        .unwrap()
-        .with_persist(client::Persist::Dir(dir.clone()))
-        .unwrap()
-        .with_device_scope("catalog", "shop", "staging")
-        .unwrap();
+    let open = || {
+        HttpTransport::new(&origin, None)
+            .unwrap()
+            .with_persist(client::Persist::Dir(dir.clone()))
+            .unwrap()
+            .with_device_scope("catalog", "shop", "staging")
+            .unwrap()
+    };
+    let client = open();
     client.invoke_public("auth.signin", &json!({})).unwrap();
     assert_eq!(
         client
-            .invoke_public("auth.verify_email", &json!({}))
+            .invoke_public(
+                "auth.verify_email",
+                &json!({"email": "person@example.test", "code": "123456"})
+            )
             .unwrap_err()
             .code,
-        "internal"
+        code
     );
-    client.invoke("catalog.find", &json!({})).unwrap();
+    open().invoke("catalog.find", &json!({})).unwrap();
 
     assert_eq!(requests.recv().unwrap().path, "/auth.signin");
     assert_eq!(requests.recv().unwrap().path, "/auth.verify_email");

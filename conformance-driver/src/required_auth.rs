@@ -53,6 +53,10 @@ pub(super) fn call(client: &Client, operation: &str, input: &Value) -> Result<Va
                 "user_id":output.user_id, "session_id":output.session_id, "email_verified":output.email_verified}),
             )
         }
+        "auth.logout" => {
+            let output = client.auth.logout(&sdk::AuthLogoutInput {})?;
+            Ok(json!({"status": output.status}))
+        }
         "auth.signin" => {
             let output = client.auth.signin(&sdk::AuthSigninInput {
                 email: text("email"),
