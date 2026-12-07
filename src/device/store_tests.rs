@@ -95,7 +95,7 @@ fn logout_block_follows_a_directory_alias_only_after_validation() {
 
     std::fs::remove_dir(&child).unwrap();
     assert!(store.read().is_err());
-    store.with_logout(false, |session| session.cleanup).unwrap();
+    store.with_logout(|session| session.cleanup).unwrap();
     std::fs::create_dir(&child).unwrap();
     assert!(Device::open(&alias, f.scope()).unwrap().read().is_ok());
 }
@@ -111,15 +111,11 @@ fn logout_block_stays_with_the_original_directory_after_a_move() {
     std::fs::rename(&root, &moved).unwrap();
     let replacement = Device::open(&root, f.scope()).unwrap();
     assert!(replacement.read().is_ok());
-    assert!(
-        original
-            .with_logout(true, |session| session.cleanup)
-            .is_err()
-    );
+    assert!(original.with_logout(|session| session.cleanup).is_err());
 
     let moved = Device::open(&moved, f.scope()).unwrap();
     assert!(moved.read().is_err());
-    moved.with_logout(false, |session| session.cleanup).unwrap();
+    moved.with_logout(|session| session.cleanup).unwrap();
     assert!(moved.read().is_ok());
 }
 
@@ -210,7 +206,7 @@ fn assert_logout_marker_blocks_restart(lock_writable: bool) {
 
     assert!(child(&f, "logout-blocked").wait().unwrap().success());
     f.open()
-        .with_logout(false, |session| {
+        .with_logout(|session| {
             assert!(!session.credentials.is_empty());
             session.cleanup
         })

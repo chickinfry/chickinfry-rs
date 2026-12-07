@@ -49,7 +49,7 @@ impl HttpTransport {
             input,
             public,
             &backend,
-            credentials.clone(),
+            Some(credentials.clone()),
         ) {
             Ok(value) => Some(decode(value)?),
             Err(error) if error.connection_lost => None,

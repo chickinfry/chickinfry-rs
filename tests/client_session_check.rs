@@ -208,6 +208,110 @@ fn pending_signup_does_not_install_credentials_but_verification_does() {
 }
 
 #[test]
+fn protected_logout_invalidates_an_in_flight_verification_on_an_empty_store() {
+    for persistent in [false, true] {
+        let release = Arc::new(Barrier::new(2));
+        let mut verified: serde_json::Value =
+            serde_json::from_str(&refresh_body("verified", "verified-refresh")).unwrap();
+        verified["email_verified"] = json!(true);
+        let gate = release.clone();
+        let (origin, requests) = serve_with(
+            &[response("HTTP/1.1 200 OK", &verified.to_string())],
+            move |_| {
+                gate.wait();
+            },
+        );
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "chickinfry-verification-logout-{}",
+            token("logout-race")
+        ));
+        let transport = HttpTransport::new(&origin, None).unwrap();
+        let client = if persistent {
+            transport
+                .with_persist(client::Persist::Dir(dir.clone()))
+                .unwrap()
+                .with_device_scope("catalog", "shop", "staging")
+                .unwrap()
+        } else {
+            transport
+                .with_session(Arc::new(client::MemoryStore::new(&origin, None).unwrap()))
+                .unwrap()
+        };
+        let verifier = client.clone();
+        let pending = std::thread::spawn(move || {
+            verifier.invoke_public(
+                "auth.verify_email",
+                &json!({"attempt":"pending","code":"123456"}),
+            )
+        });
+
+        assert_eq!(
+            requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .path,
+            "/auth.verify_email"
+        );
+        let logout = client.invoke("auth.logout", &json!({}));
+        release.wait();
+        assert_eq!(logout.unwrap_err().code, "unauthenticated");
+        assert_eq!(pending.join().unwrap().unwrap_err().code, "unauthenticated");
+        assert_eq!(
+            client.invoke("catalog.find", &json!({})).unwrap_err().code,
+            "unauthenticated"
+        );
+        assert!(requests.try_recv().is_err());
+        if persistent {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn malformed_verification_preserves_the_existing_device_session() {
+    let (origin, requests) = serve(&[
+        response(
+            "HTTP/1.1 200 OK",
+            &refresh_body("existing", "existing-refresh"),
+        ),
+        response(
+            "HTTP/1.1 200 OK",
+            &refresh_body("unverified", "unverified-refresh"),
+        ),
+        response("HTTP/1.1 200 OK", r#"{"ok":true}"#),
+    ]);
+    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "chickinfry-verification-existing-{}",
+        token("existing")
+    ));
+    let client = HttpTransport::new(&origin, None)
+        .unwrap()
+        .with_persist(client::Persist::Dir(dir.clone()))
+        .unwrap()
+        .with_device_scope("catalog", "shop", "staging")
+        .unwrap();
+    client.invoke_public("auth.signin", &json!({})).unwrap();
+    assert_eq!(
+        client
+            .invoke_public("auth.verify_email", &json!({}))
+            .unwrap_err()
+            .code,
+        "internal"
+    );
+    client.invoke("catalog.find", &json!({})).unwrap();
+
+    assert_eq!(requests.recv().unwrap().path, "/auth.signin");
+    assert_eq!(requests.recv().unwrap().path, "/auth.verify_email");
+    let protected = requests.recv().unwrap();
+    assert_eq!(protected.path, "/catalog.find");
+    assert_eq!(
+        protected.authorization,
+        Some(format!("Bearer {}", token("existing")))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn custom_transports_must_explicitly_handle_pending_signup() {
     struct PublicWrapper(HttpTransport);
 

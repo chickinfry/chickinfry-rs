@@ -799,11 +799,16 @@ impl HttpTransport {
             && let Some(scope) = self.device_scope.as_ref()
         {
             if let Some(store) = self.scoped_memory.as_ref() {
+                let shared = store_flights(&(store.clone() as Arc<dyn SessionStore>));
+                let mut generation = shared.logout_generation.lock().expect("session generation");
+                *generation = generation.wrapping_add(1);
+                let credentials = store.take();
+                drop(generation);
                 return self.invoke_runtime_logout(
                     input,
                     public,
                     LogoutSession {
-                        credentials: store.take(),
+                        credentials,
                         can_refresh: true,
                         cleanup: Ok(()),
                     },
@@ -812,9 +817,8 @@ impl HttpTransport {
             if let Some(device) =
                 self.device_store_with(scope.clone(), device::Device::open_for_logout)?
             {
-                return device.with_logout(public, |logout| {
-                    self.invoke_runtime_logout(input, public, logout)
-                });
+                return device
+                    .with_logout(|logout| self.invoke_runtime_logout(input, public, logout));
             }
         }
         let Some(store) = self.session_store()? else {
@@ -822,8 +826,7 @@ impl HttpTransport {
                 .invoke_once(operation, input, self.bearer.as_deref(), None)
                 .map(|(value, _)| value);
         };
-        let credentials = store.credentials()?;
-        self.invoke_session_operation(operation, input, public, &store, credentials)
+        self.invoke_session_operation(operation, input, public, &store, None)
     }
 
     fn invoke_runtime_logout(
@@ -869,8 +872,31 @@ impl HttpTransport {
         input: &Value,
         public: bool,
         store: &SessionBackend,
-        mut credentials: SessionCredentials,
+        selected: Option<SessionCredentials>,
     ) -> Result<Value, ClientError> {
+        let (mut credentials, verification_guard) = match store {
+            SessionBackend::Custom(custom)
+                if matches!(operation, "auth.logout" | "auth.verify_email") =>
+            {
+                let shared = store_flights(custom);
+                let mut generation = shared.logout_generation.lock().expect("session generation");
+                if operation == "auth.logout" {
+                    *generation = generation.wrapping_add(1);
+                }
+                let credentials = custom.credentials();
+                let captured = *generation;
+                drop(generation);
+                let guard = (operation == "auth.verify_email").then_some((shared, captured));
+                (credentials, guard)
+            }
+            _ => (
+                match selected {
+                    Some(credentials) => credentials,
+                    None => store.credentials()?,
+                },
+                None,
+            ),
+        };
         self.guard_store_credentials(store.origin(), &credentials)?;
         if credentials.is_empty() && !public {
             return Err(invalid_token_error());
@@ -904,6 +930,18 @@ impl HttpTransport {
                     error
                 },
             )?;
+            let version = verification_guard.as_ref().map(|(shared, expected)| {
+                (
+                    shared.logout_generation.lock().expect("session generation"),
+                    expected,
+                )
+            });
+            if version
+                .as_ref()
+                .is_some_and(|(current, expected)| **current != **expected)
+            {
+                return Err(invalid_token_error());
+            }
             let mut replaced = false;
             let saved = store.refresh(&mut |current| {
                 if current != credentials {
@@ -974,8 +1012,9 @@ impl HttpTransport {
         }
         let mut generation = previous.generation;
         let replacing = !credentials.is_empty();
-        let can_restore = replacing && previous.refreshing.is_empty();
-        if replacing || previous.login_pending {
+        let is_verification = operation == "auth.verify_email";
+        let can_restore = !is_verification && replacing && previous.refreshing.is_empty();
+        if !is_verification && (replacing || previous.login_pending) {
             // Keep old credentials available only for logout and supersede an older login.
             let mut pending = previous.clone();
             pending.login_pending = true;
@@ -1484,6 +1523,7 @@ pub fn read_output<T: serde::de::DeserializeOwned + serde::Serialize>(
 
 #[derive(Default)]
 struct RefreshFlights {
+    logout_generation: Mutex<u64>,
     map: Mutex<HashMap<String, Arc<Flight>>>,
     #[cfg(test)]
     joined: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -1643,5 +1683,58 @@ mod transport_tests {
             transport.agent.config().timeouts().global,
             Some(Duration::from_millis(30_000))
         );
+    }
+}
+
+#[cfg(test)]
+mod logout_snapshot_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct EmptyStore {
+        this: Weak<EmptyStore>,
+        check_snapshot: AtomicBool,
+    }
+
+    impl SessionStore for EmptyStore {
+        fn bound_origin(&self) -> String {
+            "http://127.0.0.1:1".into()
+        }
+
+        fn credentials(&self) -> SessionCredentials {
+            if self.check_snapshot.load(Ordering::Relaxed) {
+                let owner: Arc<dyn SessionStore> = self.this.upgrade().unwrap();
+                assert!(store_flights(&owner).logout_generation.try_lock().is_err());
+            }
+            SessionCredentials::empty()
+        }
+
+        fn refresh(
+            &self,
+            _: &mut dyn FnMut(SessionCredentials) -> Result<SessionCredentials, ClientError>,
+        ) -> Result<SessionCredentials, ClientError> {
+            unreachable!("an empty protected logout cannot refresh")
+        }
+
+        fn clear(&self, _: &SessionCredentials) {
+            unreachable!("an empty protected logout has no credentials to clear")
+        }
+    }
+
+    #[test]
+    fn logout_reads_custom_credentials_while_holding_the_verification_fence() {
+        let store = Arc::new_cyclic(|this| EmptyStore {
+            this: this.clone(),
+            check_snapshot: AtomicBool::new(false),
+        });
+        let transport = HttpTransport::new(&store.bound_origin(), None)
+            .unwrap()
+            .with_session(store.clone())
+            .unwrap();
+        store.check_snapshot.store(true, Ordering::Relaxed);
+        let error = transport
+            .invoke("auth.logout", &serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(error.code, "unauthenticated");
     }
 }

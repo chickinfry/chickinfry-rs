@@ -448,14 +448,13 @@ impl Device {
 
     pub(super) fn with_logout<T>(
         &self,
-        public: bool,
         operation: impl FnOnce(LogoutSession) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
         let mut memory = self.memory.lock().map_err(|_| error("unavailable"))?;
         let lock = self.lock();
-        let previously_blocked = self.block_logout()?;
+        self.block_logout()?;
         let lock = lock?;
-        let pending = self.logout_pending(&lock)?;
+        self.logout_pending(&lock)?;
         let state = self.load()?;
         let fallback = memory
             .take()
@@ -466,11 +465,7 @@ impl Device {
             Some(credentials) => (credentials, true),
             None => (state.stored_credentials()?, state.refreshing.is_empty()),
         };
-        let cleanup = if previously_blocked || pending || public || !credentials.is_empty() {
-            self.clear_for_logout(&lock, state.generation)
-        } else {
-            Ok(())
-        };
+        let cleanup = self.clear_for_logout(&lock, state.generation);
         if cleanup.is_ok() {
             let mut blocks = LOGOUT_BLOCKS.lock().map_err(|_| error("unavailable"))?;
             if let Some(roots) = blocks.get_mut(&self.name) {
